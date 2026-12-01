@@ -25,7 +25,8 @@ private extension View {
     ///    measure. `SettingsMetrics.maxContentWidth` holds them to roughly the
     ///    column System Settings uses. It doubles as a structural guard: with
     ///    the content's width bounded, no row inside can drive the window's
-    ///    size (see `stepperRow` for what that costs when it can).
+    ///    size (a greedy `Spacer` in a row once looped AppKit's layout until it
+    ///    threw `NSGenericException`).
     @ViewBuilder
     func settingsFormChrome() -> some View {
         #if os(macOS)
@@ -53,9 +54,9 @@ private enum SettingsMetrics {
 #endif
 
 /// The Settings tab. Top section configures AI-assisted organization (model +
-/// API key + the assist opt-in), then the Spotify credentials; Local Sync and
-/// the Blog Agent's limits sit below them, and the Log is a section beneath
-/// those, opened in a pushed screen.
+/// API key + the assist opt-in), then the Spotify credentials; Local Sync sits
+/// below them, and the Log is a section beneath those, opened in a pushed
+/// screen.
 struct SettingsView: View {
     @EnvironmentObject private var ai: AISettingsStore
     @EnvironmentObject private var spotify: SpotifySettingsStore
@@ -139,13 +140,6 @@ struct SettingsView: View {
     /// reads on every snapshot, so flipping it takes effect at once.
     @AppStorage(LockScreenPlayerSettings.enabledKey) private var lockScreenPlayerEnabled = true
 
-    // The Blog Agent's limits — same keys `BlogAgentSettings` reads at
-    // refresh time, so a change here applies to the next refresh.
-    @AppStorage(BlogAgentSettings.maxPostsKey)
-    private var blogAgentMaxPosts = BlogAgentSettings.defaultMaxPosts
-    @AppStorage(BlogAgentSettings.maxSongsPerPostKey)
-    private var blogAgentMaxSongs = BlogAgentSettings.defaultMaxSongsPerPost
-
     private enum VerifyState: Equatable {
         case idle
         case verifying
@@ -168,7 +162,6 @@ struct SettingsView: View {
                 #endif
                 everyNoiseDataSection
                 localSyncSection
-                blogAgentSection
                 #if !os(macOS)
                 engineSection
                 #endif
@@ -617,66 +610,6 @@ struct SettingsView: View {
     }
     #endif
 
-    // MARK: - Blog Agent
-
-    private var blogAgentSection: some View {
-        Section {
-            stepperRow("Posts per refresh",
-                       value: $blogAgentMaxPosts,
-                       in: BlogAgentSettings.postsRange)
-            stepperRow("Songs per post",
-                       value: $blogAgentMaxSongs,
-                       in: BlogAgentSettings.songsRange)
-        } header: {
-            Text("Blog Agent")
-        } footer: {
-            Text("How many recent posts a Blog Agent source reads on each refresh, and how many tracks it may take from a single post (found links and mentioned tracks alike).")
-        }
-    }
-
-    /// A stepper naming its setting and showing the current value.
-    ///
-    /// The two platforms build this differently, and the difference is not
-    /// cosmetic. iOS pushes the number to the trailing edge of the `Stepper`'s
-    /// own label with a `Spacer`, which is greedy — it takes whatever width it
-    /// is offered. On the Mac that is fatal: SwiftUI sizes the window to the
-    /// `Form`'s content, so a row that grows to fill the window makes the
-    /// window wider, which offers the row more width, which widens the window
-    /// again. AppKit runs the loop until it exceeds one constraints pass per
-    /// view and throws `NSGenericException` mid-layout — the window is a few
-    /// hundred thousand points wide by then — which took the whole Settings tab
-    /// down with it.
-    ///
-    /// So the Mac splits the row with `LabeledContent` instead, which divides
-    /// leading label from trailing content itself rather than being handed a
-    /// greedy spacer, and keeps the value beside the stepper it belongs to.
-    @ViewBuilder
-    private func stepperRow(_ title: String,
-                            value: Binding<Int>,
-                            in range: ClosedRange<Int>) -> some View {
-        #if os(macOS)
-        LabeledContent(title) {
-            HStack(spacing: 8) {
-                Text("\(value.wrappedValue)")
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Stepper(title, value: value, in: range)
-                    .labelsHidden()
-            }
-        }
-        #else
-        Stepper(value: value, in: range) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text("\(value.wrappedValue)")
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-        }
-        #endif
-    }
-
     // MARK: - AI
 
     private var aiSection: some View {
@@ -866,7 +799,7 @@ struct SettingsView: View {
             Text("Spotify")
         } footer: {
             if spotify.isConfigured {
-                Text("Paste a Spotify track, album, playlist or artist link into Search ▸ Download and its tracks are matched to YouTube videos and downloaded. Signing in as an app rather than as you, it reads public metadata only — your saved songs and private playlists aren't visible to it.\n\nCatalogues you open are kept on the device and never re-read, so browsing the same artist twice costs nothing. Each artist page says how old what it's showing is, and refreshes from there; clearing the cache makes every page read Spotify again.")
+                Text("Paste a Spotify track, album, playlist or artist link into the Download tab and its tracks are matched to YouTube videos and downloaded. Signing in as an app rather than as you, it reads public metadata only — your saved songs and private playlists aren't visible to it.\n\nCatalogues you open are kept on the device and never re-read, so browsing the same artist twice costs nothing. Each artist page says how old what it's showing is, and refreshes from there; clearing the cache makes every page read Spotify again.")
             } else {
                 Text("Create a free app at developer.spotify.com to get a client ID and secret, then paste them here to download Spotify links. They're stored securely in the device Keychain.")
             }

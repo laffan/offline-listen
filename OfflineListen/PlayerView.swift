@@ -180,20 +180,12 @@ enum FolderCover {
 struct PlayerView: View {
     @EnvironmentObject private var playback: PlaybackManager
     @EnvironmentObject private var library: LibraryStore
-    /// For **Find Similar**: the station is a Sources entry, made by the model,
-    /// opened through the router.
-    @EnvironmentObject private var browse: BrowseStore
-    @EnvironmentObject private var aiSettings: AISettingsStore
-    @EnvironmentObject private var router: AppRouter
-    /// Find Similar is only offered online — the station is the model's and
-    /// YouTube's work, and neither is reachable without a connection.
-    @ObservedObject private var network = NetworkMonitor.shared
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    /// Called when the player is swiped down — the root takes it back to
-    /// wherever the playing track was started (an album, the Recent list, the
-    /// Random tab's hand). Defaulted, so the screen still stands alone in a
-    /// preview.
+    /// Called when the player is swiped down (or its chevron tapped) — the
+    /// root closes it and goes back to wherever the playing track was started
+    /// (an album, the Recent list, the Random tab's hand). Defaulted, so the
+    /// screen still stands alone in a preview.
     var onSwipeDown: () -> Void = {}
 
     /// Whether captions are drawn over a video that has them. Shared with
@@ -266,6 +258,21 @@ struct PlayerView: View {
             // owns the screen, and a stray downward drag shouldn't dump you
             // out of the film.
             .gesture(swipeDown, including: isFullscreenVideo ? .subviews : .all)
+            // The swipe's visible twin: the Player is presented over the tabs,
+            // and a screen with no visible way out reads as a trap.
+            .overlay(alignment: .top) {
+                if !isFullscreenVideo {
+                    Button(action: onSwipeDown) {
+                        Image(systemName: "chevron.down")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Player")
+                }
+            }
         }
         .sheet(item: $copyingToMixtape) { track in
             MixtapePickerView(track: track) { mixtape in
@@ -553,8 +560,7 @@ struct PlayerView: View {
     }
 
     /// What the sleeve shows once it has been tapped: the things worth doing to
-    /// the song that is playing — keep it, copy it onto a tape, start a station
-    /// from it, trim it — and a tap anywhere else on the art to put them away
+    /// the song that is playing — keep it, copy it onto a tape, trim it — and a tap anywhere else on the art to put them away
     /// again.
     @ViewBuilder
     private func artworkOverlay(_ track: Track) -> some View {
@@ -570,11 +576,6 @@ struct PlayerView: View {
                 artworkButton("Copy to Mixtape", systemImage: "plus.rectangle.on.folder") {
                     copyingToMixtape = track
                     withAnimation(.easeInOut(duration: 0.18)) { artworkActions = false }
-                }
-                if network.isOnline {
-                    artworkButton("Find Similar", systemImage: "dot.radiowaves.left.and.right") {
-                        findSimilar(to: track)
-                    }
                 }
                 // A synced file is somebody's own, mirrored from outside the
                 // app — not this app's to cut.
@@ -608,22 +609,6 @@ struct PlayerView: View {
                 .padding(12)
                 .transition(.opacity)
         }
-    }
-
-    /// **Find Similar**: a Radio station seeded by this song, in Search ▸
-    /// Sources, and the app taken there to watch it fill. The model does the
-    /// work in the background, so the station's section says it's tuning in
-    /// until the first set lands.
-    private func findSimilar(to track: Track) {
-        guard aiSettings.isAuthenticated else {
-            withAnimation(.easeInOut(duration: 0.18)) { artworkActions = false }
-            flashOverArtwork("Stations are made by AI — add an Anthropic API key in Settings first.")
-            return
-        }
-        let seed = hasArtist(track) ? "\(track.artist) – \(track.title)" : track.title
-        let station = browse.radioStation(seededBy: seed)
-        withAnimation(.easeInOut(duration: 0.18)) { artworkActions = false }
-        router.pendingSource = station.id
     }
 
     private func artworkButton(_ title: String, systemImage: String,
@@ -1140,8 +1125,7 @@ struct MiniPlayerBar: View {
     @EnvironmentObject private var playback: PlaybackManager
     @EnvironmentObject private var library: LibraryStore
 
-    /// Switches to the Player tab — the mini player is a shortcut to it, not a
-    /// replacement.
+    /// Opens the Player — the mini player is the way in to it.
     let onOpen: () -> Void
 
     /// The bar's proportions, gathered so its height is one decision rather

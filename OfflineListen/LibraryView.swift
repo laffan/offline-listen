@@ -300,13 +300,12 @@ enum LibraryRoute: Hashable {
 /// one tap from each other instead of one tap and a back button.
 ///
 /// **Recent** used to be one of them; it's a tab of the app's own now, beside
-/// the Library. **Random** stands where **Added** did.
+/// the Library. **Watch** is a view of its own, behind a long press on the
+/// Library's tab-bar icon (see `RootView`).
 enum LibraryTab: String, CaseIterable, Identifiable {
     case folders
     /// Fifty songs picked at random, dealt afresh each time you come to it.
     case random
-    /// What's been pushed to the Apple Watch.
-    case watch
     /// Every active track, filed or not — the full flat view of the library.
     case all
 
@@ -316,7 +315,6 @@ enum LibraryTab: String, CaseIterable, Identifiable {
         switch self {
         case .folders: return "Folders"
         case .random: return "Random"
-        case .watch: return "Watch"
         case .all: return "All"
         }
     }
@@ -330,7 +328,7 @@ struct LibraryView: View {
     /// the Player is swiped away.
     @EnvironmentObject private var router: AppRouter
 
-    /// Called after a track starts playing so the parent can switch to the player tab.
+    /// Called after a track starts playing so the parent can open the Player.
     let onPlay: () -> Void
 
     @State private var editMode: EditMode = .inactive
@@ -586,12 +584,18 @@ struct LibraryView: View {
         .miniPlayerClearance()
     }
 
-    /// The section tabs across the top. Hidden while selecting tracks for bulk
-    /// actions — that's a mode you leave by finishing it, not by wandering off
-    /// into another section.
+    /// The section tabs across the top. Shown only while the Library is a list:
+    /// the Folders tab in its **covers** view gives the grid the whole screen,
+    /// and switching the view back to the list brings the tabs back. Hidden
+    /// too while selecting tracks for bulk actions — that's a mode you leave by
+    /// finishing it, not by wandering off into another section.
+    private var showsTabBar: Bool {
+        !editMode.isEditing && !(tab == .folders && library.folderViewMode == .cover)
+    }
+
     @ViewBuilder
     private var tabBar: some View {
-        if !editMode.isEditing {
+        if showsTabBar {
             Picker("Section", selection: $tab) {
                 ForEach(LibraryTab.allCases) { section in
                     Text(section.displayName).tag(section)
@@ -612,8 +616,6 @@ struct LibraryView: View {
         case .random:
             RandomTracksView(picks: randomPicks, onDeal: dealRandom,
                              onPlay: onPlay, share: $share)
-        case .watch:
-            WatchFolderView(onPlay: onPlay)
         case .all:
             trackList
         }
@@ -2409,11 +2411,9 @@ struct FindAlternativeView: View {
     }
 
     /// Wraps a search result as a transient `BrowseItem` so the shared preview
-    /// modal can play it. It lives nowhere in the Browse store — its
-    /// save/discard bookkeeping there is a harmless no-op.
+    /// modal can play it.
     private func browseItem(for result: YouTubeSearchResult) -> BrowseItem {
-        BrowseItem(sourceID: UUID(),
-                   title: result.title,
+        BrowseItem(title: result.title,
                    detail: result.channel,
                    url: result.url,
                    videoID: result.videoID)

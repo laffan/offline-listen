@@ -57,9 +57,8 @@ struct ENUpdateRecord: Codable, Hashable {
 }
 
 /// The harvest's one user-tunable thing, persisted in UserDefaults and edited
-/// from Settings ▸ Every Noise Data (via `@AppStorage` on the same key) — the
-/// shape `BlogAgentSettings` uses, so the store reads it directly rather than
-/// having it handed over.
+/// from Settings ▸ Every Noise Data (via `@AppStorage` on the same key), so
+/// the store reads it directly rather than having it handed over.
 enum ENUpdateSettings {
     static let enabledKey = "everyNoiseUpdatesEnabled"
 

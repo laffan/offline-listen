@@ -1088,9 +1088,9 @@ struct SpotifyClient {
         return value
     }
 
-    /// Resolves an artist's name to their Spotify id — what makes a typed-in
-    /// "Spotify Discography" Browse source work without an Every Noise tap
-    /// (which carries the id in the scraped data). Takes Spotify's top search
+    /// Resolves an artist's name to their Spotify id — what lets a library
+    /// album's **Discography** row open the catalogue without an Every Noise
+    /// tap (which carries the id in the scraped data). Takes Spotify's top search
     /// hit, which is overwhelmingly the artist meant; a misfire is visible
     /// immediately (the wrong catalogue) and fixable by retyping the name.
     func searchArtist(named name: String) async throws -> (id: String, name: String) {

@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// The Library's **Watch** tab: every track that's been pushed to the Apple
-/// Watch, regardless of where it otherwise lives in the library. Sending a track
-/// here never moves it elsewhere — this is purely for managing what's on the
-/// watch (the reverse is also true: the watch's "Clear all Tracks" empties this).
+/// The Library tab's **Watch** list (reached by a long press on the Library
+/// icon — see `RootView` — and headed by `WatchLibraryView`): every track
+/// that's been pushed to the Apple Watch, regardless of where it otherwise
+/// lives in the library. Sending a track here never moves it elsewhere — this
+/// is purely for managing what's on the watch (the reverse is also true: the
+/// watch's "Clear all Tracks" empties this).
 ///
 /// Tracks sent as part of a playlist are grouped under that folder's name; tracks
 /// sent on their own sit in a plain list. A sync-progress banner sits at the top.
@@ -65,7 +67,7 @@ struct WatchFolderView: View {
                 .miniPlayerClearance()
             }
         }
-        // A tab of the Library, so no title of its own.
+        // `WatchLibraryView` heads it.
     }
 
     private func row(for track: Track, queue: [Track]) -> some View {
@@ -85,6 +87,45 @@ struct WatchFolderView: View {
                 Label("Remove from Watch", systemImage: "applewatch.slash")
             }
             .tint(.indigo)
+        }
+    }
+}
+
+/// The Watch view as the Library tab shows it: the list under a large
+/// **Watch** heading (the way Recent heads itself — no navigation bar), with
+/// a button back to the library beside it. Tapping the Library icon again, or
+/// long-pressing it, goes back too.
+struct WatchLibraryView: View {
+    @EnvironmentObject private var router: AppRouter
+    let onPlay: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Watch")
+                        .font(.largeTitle.weight(.bold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button {
+                        router.libraryShowsWatch = false
+                    } label: {
+                        Label("Library", systemImage: "music.note.list")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .accessibilityLabel("Back to the Library")
+                }
+                .padding(.horizontal)
+                .padding(.top, 4)
+                .padding(.bottom, 4)
+
+                WatchFolderView(onPlay: onPlay)
+                    .frame(maxHeight: .infinity)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            #if !os(macOS)
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
         }
     }
 }

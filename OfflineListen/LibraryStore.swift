@@ -88,6 +88,7 @@ final class LibraryStore: ObservableObject {
 
     private var cachedArchivedFolderIDs: Set<UUID>?
     private var cachedActiveTracks: [Track]?
+    private var cachedAddedTracks: [Track]?
     private var cachedTrackIndexByID: [UUID: Int]?
     private var cachedFolderTrackCounts: [UUID: Int]?
     private var cachedTracksByFolder: [UUID: [Track]]?
@@ -100,6 +101,7 @@ final class LibraryStore: ObservableObject {
 
     private func invalidateTrackDerived() {
         cachedActiveTracks = nil
+        cachedAddedTracks = nil
         cachedTrackIndexByID = nil
         cachedFolderTrackCounts = nil
         cachedTracksByFolder = nil
@@ -114,6 +116,7 @@ final class LibraryStore: ObservableObject {
         cachedArchivedFolderIDs = nil
         // Which tracks are active depends on which folders are archived.
         cachedActiveTracks = nil
+        cachedAddedTracks = nil
     }
 
     /// Every folder id that is archived, directly or by inheritance — the
@@ -378,6 +381,18 @@ final class LibraryStore: ObservableObject {
         cachedActiveTracks = value
         return value
     }
+    /// The Recent tab's **Added** list: every active audio track, newest
+    /// download first. Sorted on `dateAdded` rather than the array's order,
+    /// because the two disagree — a download inserts at the top, a sync import
+    /// appends at the bottom, and reordering a folder moves tracks wholesale.
+    /// Videos are left out; the video library already lists them by arrival.
+    var addedTracks: [Track] {
+        if let cached = cachedAddedTracks { return cached }
+        let value = activeTracks.filter { !$0.isVideo }.sorted { $0.dateAdded > $1.dateAdded }
+        cachedAddedTracks = value
+        return value
+    }
+
     /// Individually-archived loose tracks (not those merely living in an
     /// archived folder, which are reached by opening the folder in the Archive).
     var archivedTracks: [Track] { tracks.filter { $0.isArchived } }

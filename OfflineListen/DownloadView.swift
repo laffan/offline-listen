@@ -5,11 +5,11 @@ struct DownloadView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackManager
 
-    /// Switches to the player tab after starting playback.
+    /// Opens the Player after starting playback.
     let onPlay: () -> Void
-    /// Whether Download is the Search section showing. The section stays alive
-    /// behind the others, so leaving it doesn't take the field's focus with
-    /// it — this does, or the keyboard would stay up over the map.
+    /// Whether the Download tab is the one showing. Leaving it doesn't take the
+    /// field's focus with it — this does, or the keyboard would stay up over
+    /// the next tab.
     var isActive = true
 
     @State private var urlText = ""
@@ -38,12 +38,22 @@ struct DownloadView: View {
             .contains { DownloadManager.isDownloadableToken(String($0)) }
     }
 
-    /// The Search tab's **Download** section. It sits inside that tab's
-    /// navigation stack rather than owning one, and with no bar at the top of
-    /// it **Clear** — what the bar used to carry — sits on a row of its own
-    /// beneath the field. (The engine refresh that shared that row lives in
-    /// Settings now.)
+    /// The **Download** tab. No navigation bar: the field heads the screen, and
+    /// **Clear** sits on a row of its own beneath it. (The engine refresh lives
+    /// in Settings.)
     var body: some View {
+        NavigationStack {
+            queueScreen
+                .padding(.top, 8)
+                .navigationTitle("Download")
+                .navigationBarTitleDisplayMode(.inline)
+                #if !os(macOS)
+                .toolbar(.hidden, for: .navigationBar)
+                #endif
+        }
+    }
+
+    private var queueScreen: some View {
         VStack(spacing: 12) {
             inputCard
             queueActions
@@ -96,8 +106,7 @@ struct DownloadView: View {
         }
     }
 
-    /// Clear, on the right — where it sat in the navigation bar when Download
-    /// was a tab of its own.
+    /// Clear, on the right.
     private var queueActions: some View {
         HStack {
             Spacer()
@@ -737,11 +746,9 @@ private struct SearchResultsView: View {
     }
 
     /// Wraps a search result as a transient `BrowseItem` so the shared preview
-    /// modal can play it. The item lives nowhere in the Browse store — its
-    /// save/discard bookkeeping there is a harmless no-op.
+    /// modal can play it.
     private func browseItem(for result: YouTubeSearchResult) -> BrowseItem {
-        BrowseItem(sourceID: UUID(),
-                   title: result.title,
+        BrowseItem(title: result.title,
                    detail: result.channel,
                    url: result.url,
                    videoID: result.videoID)

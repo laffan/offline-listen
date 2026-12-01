@@ -53,7 +53,7 @@ enum WidgetBridge {
     }
 
     /// Reads the visit log straight off disk. The browser's store loads it
-    /// lazily — nothing touches `everynoise-history.json` until the Browse tab
+    /// lazily — nothing touches `everynoise-history.json` until the Search tab
     /// is opened — so without this a launch that never got there would leave
     /// the widget's browse rows on whatever the last session wrote, forever.
     static func publishBrowseFromHistory() {
@@ -108,7 +108,7 @@ private extension WidgetBrowseEntry {
 /// it.
 ///
 /// It's a two-step because neither destination is reachable synchronously from
-/// `onOpenURL`: a cold launch hasn't selected the Browse tab yet, and the genre
+/// `onOpenURL`: a cold launch hasn't selected the Search tab yet, and the genre
 /// index is read off the main thread after the browser appears.
 @MainActor
 final class AppRouter: ObservableObject {
@@ -116,31 +116,32 @@ final class AppRouter: ObservableObject {
     @Published var pendingBrowse: WidgetDeepLink.BrowseTarget?
     /// A track to start playing, cleared by `RootView` once it has.
     @Published var pendingTrackID: UUID?
-    /// A tab to show, from a tap on the lock screen player — the Player, or
-    /// Recent from its Recent button. Cleared by `RootView` once it's showing.
+    /// A tab to show — Recent, from the lock screen player's Recent button.
+    /// Cleared by `RootView` once it's showing.
     @Published var pendingTab: Tab?
+    /// Set by a tap on the lock screen player: open the Player. Cleared by
+    /// `RootView` once it's up.
+    @Published var pendingPlayer = false
+    /// Whether the Library tab is showing the **Watch** view rather than the
+    /// library itself — switched by a long press on the Library's tab-bar
+    /// icon (see `RootView`).
+    @Published var libraryShowsWatch = false
 
     // MARK: Where the playing track came from
 
     /// Where the track now playing was started — what the Player's swipe-down
     /// goes back to. Stamped by `RootView` as each track starts.
     private(set) var playContext: PlayContext?
-    /// The Library's, the Search tab's and the Recent tab's current spots,
-    /// kept up to date by those screens so a track starting can be stamped
-    /// with where it started. Plain properties: they're read at that moment
-    /// and nothing redraws over them.
+    /// The Library's and the Recent tab's current spots, kept up to date by
+    /// those screens so a track starting can be stamped with where it started.
+    /// Plain properties: they're read at that moment and nothing redraws over
+    /// them.
     var libraryPlace = LibraryPlace()
-    var searchSection: SearchSection = .browse
     var recentTab: RecentTab = .pinned
-    /// A spot for the Library (or the Search or Recent tab) to go back to, set
-    /// by the Player's swipe-down and cleared by the screen once it has.
+    /// A spot for the Library (or the Recent tab) to go back to, set by the
+    /// Player's swipe-down and cleared by the screen once it has.
     @Published var pendingLibraryPlace: LibraryPlace?
-    @Published var pendingSearchSection: SearchSection?
     @Published var pendingRecentTab: RecentTab?
-    /// A source for Search ▸ Sources to scroll to and open — set by the
-    /// Player's **Find Similar**, which has just made a station there, and
-    /// cleared by the list once it has shown it.
-    @Published var pendingSource: UUID?
     /// Counts the times the Library tab has been *visited* — picked from the
     /// tab bar — as against gone back to from the Player. The Random list
     /// deals itself a fresh hand on each visit and keeps the one it was
@@ -150,15 +151,16 @@ final class AppRouter: ObservableObject {
     /// taken per visit on the same terms.
     @Published private(set) var recentVisits = 0
 
-    /// Notes the screen a track is starting from. The Player and Settings
-    /// start nothing of their own, so a start from there (the widget's, which
-    /// says where it belongs itself) leaves the last context as it was.
+    /// Notes the screen a track is starting from. Settings starts nothing of
+    /// its own, so a start from there (the widget's, which says where it
+    /// belongs itself) leaves the last context as it was.
     func notePlayStarted(on tab: Tab) {
         switch tab {
-        case .search: playContext = .search(searchSection)
-        case .library: playContext = .library(libraryPlace)
+        case .search: playContext = .search
+        case .download: playContext = .download
+        case .library: playContext = libraryShowsWatch ? .watch : .library(libraryPlace)
         case .recent: playContext = .recent(recentTab)
-        case .player, .settings: break
+        case .settings: break
         }
     }
 
@@ -171,7 +173,7 @@ final class AppRouter: ObservableObject {
         switch tab {
         case .library: libraryVisits += 1
         case .recent: recentVisits += 1
-        case .search, .player, .settings: break
+        case .search, .download, .settings: break
         }
     }
 
@@ -187,7 +189,7 @@ final class AppRouter: ObservableObject {
         case .track(let id):
             pendingTrackID = id
         case .player:
-            pendingTab = .player
+            pendingPlayer = true
         case .recent:
             // The list first, so the Recent tab finds it waiting however it
             // comes up — already alive behind the tab bar, or built fresh.
@@ -202,8 +204,11 @@ final class AppRouter: ObservableObject {
 /// Where in the app a track was started, so swiping the Player away can go back
 /// there rather than to wherever the Player happened to be opened from.
 enum PlayContext: Equatable {
-    case search(SearchSection)
+    case search
+    case download
     case library(LibraryPlace)
+    /// The Library tab's Watch view.
+    case watch
     case recent(RecentTab)
 }
 

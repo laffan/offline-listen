@@ -275,8 +275,7 @@ struct FolderDetailView: View {
     }
 
     /// The **Discography** row at the foot of an album: the artist's catalogue,
-    /// read live from Spotify — the same browser the Every Noise map and a
-    /// Browse Artist source push.
+    /// read live from Spotify — the same browser the Every Noise map pushes.
     private func discographyRow(_ artist: String) -> some View {
         NavigationLink(value: LibraryRoute.discography(artist)) {
             Label("Discography", systemImage: "square.stack")
@@ -423,8 +422,7 @@ struct FolderDetailView: View {
 /// An album folder's artist, as their live catalogue — the shared
 /// `DiscographyBrowserView` behind the **Discography** button at the foot of
 /// an album. All a library folder knows about the artist is their *name*, so
-/// the provider is left to resolve it through Spotify's search, exactly as a
-/// typed Artist source does.
+/// the provider is left to resolve it through Spotify's search.
 ///
 /// It needs the Settings ▸ Spotify credentials, like every other way into the
 /// catalogue; without them it says so rather than pushing an empty screen.
@@ -433,7 +431,6 @@ struct LibraryDiscographyView: View {
 
     @EnvironmentObject private var spotifySettings: SpotifySettingsStore
     @EnvironmentObject private var aiSettings: AISettingsStore
-    @EnvironmentObject private var browse: BrowseStore
 
     var body: some View {
         if let client = spotifySettings.client {
@@ -441,22 +438,7 @@ struct LibraryDiscographyView: View {
                 title: artistName,
                 provider: SpotifyDiscographyProvider(client: client,
                                                      artistName: artistName,
-                                                     aiSettings: aiSettings),
-                // Same as the Every Noise push: liking a record enough to
-                // open its catalogue is the moment you'd follow the artist.
-                addSource: DiscographyAddSource(
-                    isAdded: {
-                        browse.sources.contains {
-                            $0.kind == .artist
-                                && $0.artistSourceMode == .spotifyDiscography
-                                && $0.input.caseInsensitiveCompare(artistName) == .orderedSame
-                        }
-                    },
-                    add: {
-                        browse.addSource(kind: .artist, name: artistName,
-                                         input: artistName,
-                                         artistMode: .spotifyDiscography)
-                    }))
+                                                     aiSettings: aiSettings))
         } else {
             ContentUnavailableViewCompat(
                 title: "Couldn't load the discography",
@@ -630,6 +612,8 @@ enum RecentTab: String, CaseIterable, Identifiable {
     case pinned
     /// What you've played, newest first.
     case recent
+    /// Everything downloaded, newest first.
+    case added
     /// The songs that have gone longest unplayed.
     case ignored
 
@@ -639,16 +623,17 @@ enum RecentTab: String, CaseIterable, Identifiable {
         switch self {
         case .pinned: return "Pinned"
         case .recent: return "Recent"
+        case .added: return "Added"
         case .ignored: return "Ignored"
         }
     }
 }
 
-/// The **Recent** tab — a tab of the app's own, between the Library and the
-/// Player: what you've been listening to (and what you haven't) is a place
+/// The **Recent** tab — a tab of the app's own, between the Library and
+/// Settings: what you've been listening to (and what you haven't) is a place
 /// you go as often as the library itself. Divided like the Library, by a strip
-/// of tabs across the top: **Pinned** (where it opens), **Recent** and
-/// **Ignored**. The lists themselves are `RecentTracksView`.
+/// of tabs across the top: **Pinned** (where it opens), **Recent**, **Added**
+/// and **Ignored**. The lists themselves are `RecentTracksView`.
 ///
 /// No navigation bar: nothing here needs one — Clear sits at the foot of the
 /// log, the way History's does in Browse. The section showing heads the
@@ -659,7 +644,7 @@ struct RecentView: View {
     /// to it — and asks for one when the Player is swiped back here.
     @EnvironmentObject private var router: AppRouter
 
-    /// Switches to the player tab after starting playback.
+    /// Opens the Player after starting playback.
     let onPlay: () -> Void
 
     @State private var tab: RecentTab = .pinned
@@ -745,8 +730,8 @@ struct RecentView: View {
     }
 }
 
-/// The Recent tab's lists — **Pinned**, the **Recent** log, and **Ignored** —
-/// one at a time, as its tab strip picks.
+/// The Recent tab's lists — **Pinned**, the **Recent** log, **Added** and
+/// **Ignored** — one at a time, as its tab strip picks.
 ///
 /// The log is a log rather than a place — the tracks live wherever they
 /// normally do, and nothing here moves or deletes them. A track appears once
@@ -759,6 +744,9 @@ struct RecentView: View {
 /// *reference*, not a filing: nothing moves on disk and a pinned track keeps
 /// whatever folder it actually lives in, so pinning and unpinning are as free
 /// as removing a listen.
+///
+/// **Added** is every audio track, newest download first
+/// (`LibraryStore.addedTracks`).
 ///
 /// **Ignored** is the songs that have gone longest without a play (see
 /// `LibraryStore.ignoredSongs`), as `RecentView` snapshotted them on arrival.
@@ -799,6 +787,7 @@ struct RecentTracksView: View {
             switch tab {
             case .pinned: pinnedList
             case .recent: logList
+            case .added: addedList
             case .ignored: ignoredList
             }
         }
@@ -830,7 +819,7 @@ struct RecentTracksView: View {
             ContentUnavailableViewCompat(
                 title: "Nothing pinned",
                 systemImage: "pin",
-                description: "Swipe a track right in Recent or Ignored — or tap the sleeve in the Player — to keep it here, where the log can't scroll it away."
+                description: "Swipe a track right in Recent, Added or Ignored — or tap the sleeve in the Player — to keep it here, where the log can't scroll it away."
             )
         } else {
             List {
@@ -871,6 +860,29 @@ struct RecentTracksView: View {
                 }
                 .padding(.vertical, 6)
                 .listRowSeparator(.hidden)
+            }
+            .listStyle(.plain)
+            .miniPlayerClearance()
+        }
+    }
+
+    /// Every audio track, newest download first, each row saying when it
+    /// arrived. A tap plays on down the list in the order shown.
+    @ViewBuilder
+    private var addedList: some View {
+        let added = library.addedTracks
+        if added.isEmpty {
+            ContentUnavailableViewCompat(
+                title: "Nothing added yet",
+                systemImage: "arrow.down.circle",
+                description: "Everything you download turns up here — newest first."
+            )
+        } else {
+            List {
+                ForEach(added) { track in
+                    row(track, in: added, playsAsFolder: true,
+                        detail: relativeDate(track.dateAdded))
+                }
             }
             .listStyle(.plain)
             .miniPlayerClearance()

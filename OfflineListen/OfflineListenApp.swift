@@ -11,16 +11,11 @@ struct OfflineListenApp: App {
     @StateObject private var aiSettings: AISettingsStore
     @StateObject private var aiOrganizer: AIOrganizer
     @StateObject private var spotifySettings: SpotifySettingsStore
-    @StateObject private var browse: BrowseStore
     @StateObject private var localSync: LocalSyncStore
     /// App-level so both the Every Noise browser (which feeds it) and Settings
     /// (which exports it) see the same store — a browser-local one would be
     /// invisible to Settings.
     @StateObject private var everyNoiseUpdates: ENUpdateStore
-    /// Also app-level: the browser fills it, its own button shows it, and an
-    /// artist's (pushed) discography page saves into it — a store injected
-    /// inside the browser would be invisible to the last of those.
-    @StateObject private var savedForLater = SavedForLaterStore()
     /// Where a tapped home-screen widget row is parked until the screen that
     /// can act on it is up.
     @StateObject private var router = AppRouter()
@@ -43,7 +38,6 @@ struct OfflineListenApp: App {
                                         aiOrganizer: aiOrganizer,
                                         spotifySettings: spotifySettings)
         _downloads = StateObject(wrappedValue: downloads)
-        _browse = StateObject(wrappedValue: BrowseStore(aiSettings: aiSettings))
         _everyNoiseUpdates = StateObject(wrappedValue: ENUpdateStore())
         let playback = PlaybackManager(library: library)
         _playback = StateObject(wrappedValue: playback)
@@ -102,10 +96,8 @@ struct OfflineListenApp: App {
                 .environmentObject(aiSettings)
                 .environmentObject(aiOrganizer)
                 .environmentObject(spotifySettings)
-                .environmentObject(browse)
                 .environmentObject(localSync)
                 .environmentObject(everyNoiseUpdates)
-                .environmentObject(savedForLater)
                 .environmentObject(router)
                 // Shared rather than owned here: the extractors reach it as a
                 // singleton (they have no view context), and this is what puts

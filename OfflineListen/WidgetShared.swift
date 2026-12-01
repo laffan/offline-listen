@@ -153,7 +153,7 @@ enum WidgetDeepLink: Hashable {
     case browse(BrowseTarget)
     /// Start playing this track.
     case track(id: UUID)
-    /// The Player tab, as it is — what tapping the lock screen player opens.
+    /// The Player, as it is — what tapping the lock screen player opens.
     case player
     /// The Recent tab's **Recent** list — the lock screen player's Recent
     /// button.

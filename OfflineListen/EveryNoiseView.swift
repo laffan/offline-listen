@@ -1,13 +1,11 @@
 import SwiftUI
 
-/// The in-app Every Noise at Once browser — the Search tab's **Browse**
-/// section: the site's genre map, faithfully — **Map**, **List** and **Scan**
+/// The in-app Every Noise at Once browser — the whole of the Search tab: the
+/// site's genre map, faithfully — **Map**, **List**, **Scan** and **History**
 /// modes plus a **Find** field, at both levels. Tapping a genre reveals its
 /// constituent artists positioned in rough relation to one another; tapping an
-/// artist plays their 30-second top-track preview and offers a **+** that
-/// opens their live Spotify discography — or, when Spotify isn't configured,
-/// files them into Sources as a regular Artist source (Top 10 or Search
-/// Discography).
+/// artist plays their 30-second top-track preview and, with Spotify
+/// credentials saved, offers a **+** that opens their live discography.
 struct EveryNoiseView: View {
     @EnvironmentObject private var playback: PlaybackManager
     /// Gates the Find field's Spotify target and the scan's "+", both of which
@@ -19,12 +17,6 @@ struct EveryNoiseView: View {
     /// The maps ignore the bottom safe area, so the mini player's height is
     /// handed to them as extra content inset (UIKit can't see the SwiftUI bar).
     @Environment(\.miniPlayerHeight) private var miniPlayerHeight
-
-    /// Whether Browse is the Search section showing. The tab keeps its other
-    /// sections alive behind this one rather than rebuilding the map on every
-    /// switch, so leaving doesn't make it disappear — this is what stops a
-    /// preview playing on under the Download queue.
-    var isActive = true
 
     @StateObject private var store = EveryNoiseStore()
     @StateObject private var player = ENPreviewPlayer()
@@ -80,9 +72,8 @@ struct EveryNoiseView: View {
                 browser
             }
         }
-        // No title or toolbar: the Search tab's section buttons sit where the
-        // navigation bar would, and the map wants every point of height it can
-        // get. The mode bar underneath says where you are.
+        // No title or toolbar: the map wants every point of height it can
+        // get. The mode bar says where you are.
         .navigationDestination(isPresented: genreIsPushed) {
             if let pushedGenre {
                 // Pushed destinations are hosted by Browse's NavigationStack,
@@ -115,13 +106,12 @@ struct EveryNoiseView: View {
         // (the genres land).
         .onChange(of: router.pendingBrowse) { _ in openPendingBrowse() }
         .onChange(of: store.genres.count) { _ in openPendingBrowse() }
+        // Leaving the tab stops a snippet rather than letting it play on
+        // under another screen.
         .onDisappear { player.stop() }
-        .onChange(of: isActive) { active in
-            if !active { player.stop() }
-        }
     }
 
-    /// Opens whatever a widget row or a Bookmarks row asked for — the same
+    /// Opens whatever a widget row asked for — the same
     /// three destinations a History row leads to. Nothing is cleared until it
     /// resolves, so a tap that lands mid-load isn't dropped; an unresolvable
     /// one (a dataset rebuilt without that genre) is, rather than being
@@ -937,9 +927,6 @@ struct ENGenreListView: View {
                         .accessibilityLabel("Sort by similarity to \(genre.name)")
                     }
                 }
-                // The same swipe History has: keep this one to come back to.
-                .saveForLaterSwipe(SavedForLaterItem(kind: .genre, genreKey: genre.key,
-                                                     name: genre.name, color: genre.color))
             }
             .listStyle(.plain)
             .everyNoiseBottomClearance()
@@ -952,8 +939,8 @@ struct ENGenreListView: View {
 }
 
 /// History mode: the visit log, newest first — every genre you've opened and
-/// every artist you've tapped, distinguished by icon (guitars vs. mic, the
-/// same glyphs the Browse source kinds use). Tapping a genre re-opens its
+/// every artist you've tapped, distinguished by icon (guitars vs. mic).
+/// Tapping a genre re-opens its
 /// artists; tapping an artist re-opens their genre with the artist selected
 /// and centered. The Find field filters it; rows swipe to delete.
 struct ENHistoryView: View {
@@ -1030,10 +1017,6 @@ struct ENHistoryView: View {
                             Label("Remove", systemImage: "trash")
                         }
                     }
-                    // Swiping the other way keeps it instead of forgetting it:
-                    // the row goes to the bookmark button's list, and stays in
-                    // History as the log entry it is.
-                    .saveForLaterSwipe(entry.savedForLater)
                 }
 
                 // Clearing is a whole-log action, so it belongs where the whole
@@ -1216,8 +1199,8 @@ struct ENScanBar: View {
 
 /// A genre's own page: the constituent artists in rough relation to one
 /// another, with the same Map/List/Scan + Find controls. Tapping an artist
-/// plays their top-track preview and opens the action bar with the **+**
-/// that creates an Artist source in Browse.
+/// plays their top-track preview and opens the action bar, whose **+** opens
+/// their live discography.
 struct ENGenreView: View {
     let genre: ENGenre
     /// When set (a History artist row), this artist is selected — action bar,
@@ -1232,7 +1215,6 @@ struct ENGenreView: View {
     /// environment objects, so the push inherits them.
     @EnvironmentObject private var updates: ENUpdateStore
     @EnvironmentObject private var spotifySettings: SpotifySettingsStore
-    @EnvironmentObject private var savedForLater: SavedForLaterStore
     /// The artist map ignores the bottom safe area — the mini player's height
     /// rides in as extra content inset, same as the genre map.
     @Environment(\.miniPlayerHeight) private var miniPlayerHeight
@@ -1269,14 +1251,6 @@ struct ENGenreView: View {
         shardArtists.map { updates.merged($0, genre: genre) }
     }
 
-    /// This genre as a saved row — the same shape the genre list's swipe and a
-    /// History row save, so the two can never disagree about whether it's on
-    /// the list (the store matches genres on their map key).
-    private var bookmark: SavedForLaterItem {
-        SavedForLaterItem(kind: .genre, genreKey: genre.key,
-                          name: genre.name, color: genre.color)
-    }
-
     var body: some View {
         Group {
             if let artists {
@@ -1298,21 +1272,6 @@ struct ENGenreView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                // Keeping the genre you're *in* was the one place the saved
-                // list couldn't be reached from: an artist has the bookmark in
-                // their action bar, a Spotify artist has the tile on their
-                // page, and a genre had only the swipe on a row somewhere
-                // else. A switch, like both of those — filled while it's on
-                // the list, empty when tapped again.
-                Button {
-                    savedForLater.toggle(bookmark)
-                } label: {
-                    Image(systemName: savedForLater.contains(bookmark) ? "bookmark.fill" : "bookmark")
-                }
-                .accessibilityLabel(savedForLater.contains(bookmark)
-                                    ? "Remove \(genre.name) from Saved for Later"
-                                    : "Save \(genre.name) for later")
-
                 // The genre's own example preview, up beside its name.
                 Button {
                     if player.currentID == genre.key {
@@ -1429,15 +1388,14 @@ struct ENGenreView: View {
                 ENScanEntry(id: $0.id, label: $0.name, detail: $0.exampleTrack,
                             preview: $0.preview)
             }, index: $scanIndex, player: player, unit: "artists",
-               // Stops the scan on whoever is playing and opens them — their
-               // discography with Spotify configured, otherwise the map with
-               // their action bar up, which offers the same "+" choices.
-               onOpenCurrent: { entry in openScanned(entry, in: artists) }) { entry in
+               // Stops the scan on whoever is playing and opens their
+               // discography — which needs Spotify, so without it there's no "+".
+               onOpenCurrent: spotifySettings.isConfigured
+                   ? { (entry: ENScanEntry) in openScanned(entry, in: artists) } : nil) { entry in
                 centerRequest = NoiseMapCenter(id: entry.id, token: UUID())
             }
         } else if let selected {
             ENArtistBar(artist: selected, player: player,
-                        bookmark: bookmark(for: selected),
                         onBrowseDiscography: {
                             discographyArtist = selected
                         })
@@ -1539,7 +1497,6 @@ struct ENGenreView: View {
                         .accessibilityLabel("Sort by similarity to \(artist.name)")
                     }
                 }
-                .saveForLaterSwipe(bookmark(for: artist))
             }
             .listStyle(.plain)
             .everyNoiseBottomClearance()
@@ -1550,11 +1507,9 @@ struct ENGenreView: View {
         }
     }
 
-    /// The scan's "+": stop on this artist and go where their action bar's own
-    /// "+" would go. With Spotify configured that's their discography, in one
-    /// step; without it there's no live catalogue to open, so the next best
-    /// thing is to put them on the map with the bar up, whose "+" then offers
-    /// the Browse-source route instead.
+    /// The scan's "+": stop on this artist and open their discography. An
+    /// artist the dataset has no Spotify id for is put on the map with their
+    /// action bar up instead.
     private func openScanned(_ entry: ENScanEntry, in artists: [ENArtist]) {
         guard let artist = artists.first(where: { $0.id == entry.id }) else { return }
         if artist.spotify != nil, spotifySettings.isConfigured {
@@ -1563,13 +1518,6 @@ struct ENGenreView: View {
             pendingSelectID = artist.id
             mode = .map
         }
-    }
-
-    /// An artist of this genre as something to save — the same row History
-    /// would file, so a saved artist re-opens here with them selected.
-    private func bookmark(for artist: ENArtist) -> SavedForLaterItem {
-        SavedForLaterItem(kind: .artist, genreKey: genre.key, artistID: artist.id,
-                          name: artist.name, color: artist.color, detail: genre.name)
     }
 
     /// Tap an artist: the preview starts right away, the action bar (with
@@ -1605,29 +1553,20 @@ struct ENGenreView: View {
 }
 
 /// The tapped artist's bar: name + example track, play/pause for the preview
-/// snippet, a **bookmark** that keeps them for later, and the **+** that files
-/// them into Browse as an Artist source — Top 10 or Discography, the same two
-/// depths the rest of the app offers.
+/// snippet, and — with Spotify credentials saved — the **+** that opens the
+/// artist's live discography.
 struct ENArtistBar: View {
     let artist: ENArtist
     @ObservedObject var player: ENPreviewPlayer
-    /// This artist as a saved row, built by the genre view (which knows the
-    /// genre they belong to).
-    let bookmark: SavedForLaterItem
     /// Pushes the live-from-Spotify discography (offered when credentials are
     /// saved — the scraped dataset itself carries no discographies).
     var onBrowseDiscography: (() -> Void)? = nil
 
     @EnvironmentObject private var playback: PlaybackManager
-    @EnvironmentObject private var browse: BrowseStore
     @EnvironmentObject private var spotifySettings: SpotifySettingsStore
-    @EnvironmentObject private var savedForLater: SavedForLaterStore
     /// The artist map underneath ignores the bottom safe area, so the mini
     /// player doesn't push this bar up on its own — it clears it by hand.
     @Environment(\.miniPlayerHeight) private var miniPlayerHeight
-
-    @State private var choosingMode = false
-    @State private var added: ArtistSourceMode?
 
     var body: some View {
         HStack(spacing: 14) {
@@ -1670,80 +1609,24 @@ struct ENArtistBar: View {
 
             Spacer()
 
-            if let added {
-                Label(added == .topTracks ? "Top 10 added" : "Discography added",
-                      systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
-            } else {
+            if offersLiveDiscography, let onBrowseDiscography {
                 Button {
-                    // With Spotify configured, skip the popup entirely: the
-                    // "+" goes straight to the artist's real discography (its
-                    // pinned "Search Top 10" row covers the popup's Top 10).
-                    // The Top 10 / Search Discography chooser remains the
-                    // fallback when the live catalogue isn't reachable.
-                    if offersLiveDiscography, let onBrowseDiscography {
-                        onBrowseDiscography()
-                    } else {
-                        choosingMode = true
-                    }
+                    onBrowseDiscography()
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 30))
                 }
-                .accessibilityLabel(offersLiveDiscography
-                                    ? "Browse \(artist.name)'s discography"
-                                    : "Add \(artist.name) to Sources")
+                .accessibilityLabel("Browse \(artist.name)'s discography")
             }
-
-            // Where the bar's close button used to be. Dismissing it was the
-            // least useful thing you could do to an artist you'd just tapped —
-            // another tap on the map replaces the selection anyway, and
-            // leaving the mode clears it — so the slot goes to the one action
-            // that keeps them: onto the Saved for Later list, without leaving
-            // the map or interrupting the snippet.
-            //
-            // A switch, not a one-way door: it fills in when they're on the
-            // list and empties when tapped again. The bare bookmark shape (no
-            // circle around it) at a size that balances the "+" beside it, in
-            // the same accent, since the two are the same kind of thing.
-            let saved = savedForLater.contains(bookmark)
-            Button {
-                savedForLater.toggle(bookmark)
-            } label: {
-                Image(systemName: saved ? "bookmark.fill" : "bookmark")
-                    .font(.system(size: 26))
-            }
-            .accessibilityLabel(saved ? "Remove \(artist.name) from Saved for Later"
-                                      : "Save \(artist.name) for later")
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.regularMaterial)
         .padding(.bottom, miniPlayerHeight)
-        .confirmationDialog("", isPresented: $choosingMode) {
-            Button(ArtistSourceMode.topTracks.displayName) { add(.topTracks) }
-            Button(ArtistSourceMode.discography.displayName) { add(.discography) }
-        }
-        .onChange(of: artist.id) { _ in added = nil }
     }
 
     private var offersLiveDiscography: Bool {
         spotifySettings.isConfigured && artist.spotify != nil && onBrowseDiscography != nil
-    }
-
-    /// Mirrors the Blog Agent's tap-an-artist flow: create the source and
-    /// kick off its first refresh so it lands populated. The confirmation
-    /// badge steps aside after a beat so the *other* depth stays addable.
-    private func add(_ mode: ArtistSourceMode) {
-        let source = browse.addSource(kind: .artist, name: artist.name,
-                                      input: artist.name, artistMode: mode)
-        Task { await browse.refresh(source) }
-        added = mode
-        Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if added == mode { added = nil }
-        }
     }
 }
 
@@ -1767,14 +1650,6 @@ struct ENDiscographyView: View {
 
     @EnvironmentObject private var spotifySettings: SpotifySettingsStore
     @EnvironmentObject private var aiSettings: AISettingsStore
-    @EnvironmentObject private var browse: BrowseStore
-    @EnvironmentObject private var savedForLater: SavedForLaterStore
-
-    /// This artist as a bookmark: a Spotify-kind row, exactly like one saved
-    /// from a Find ▸ Spotify visit, so it re-opens this same page.
-    private var bookmark: SavedForLaterItem {
-        SavedForLaterItem(kind: .spotify, genreKey: "", artistID: spotifyID, name: artistName)
-    }
 
     var body: some View {
         if let client = spotifySettings.client {
@@ -1784,25 +1659,6 @@ struct ENDiscographyView: View {
                                                      artistName: artistName,
                                                      artistID: spotifyID,
                                                      aiSettings: aiSettings),
-                // "Add as Source" files this artist into Browse as a
-                // discography-mode Artist source (the same catalogue,
-                // persistently followed from the Browse tab).
-                addSource: DiscographyAddSource(
-                    isAdded: {
-                        browse.sources.contains {
-                            $0.kind == .artist
-                                && $0.artistSourceMode == .spotifyDiscography
-                                && $0.input.caseInsensitiveCompare(artistName) == .orderedSame
-                        }
-                    },
-                    add: {
-                        browse.addSource(kind: .artist, name: artistName,
-                                         input: artistName,
-                                         artistMode: .spotifyDiscography)
-                    }),
-                saveForLater: DiscographySaveForLater(
-                    isSaved: { savedForLater.contains(bookmark) },
-                    toggle: { savedForLater.toggle(bookmark) }),
                 exampleTrack: exampleTrack)
         } else {
             ContentUnavailableViewCompat(

@@ -45,9 +45,8 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// The release this job is one track of, set only by `enqueueAlbum` —
     /// **Download Album**. It's what folds the record's tracks into one
     /// collapsible group in the Download tab, and it's deliberately narrower
-    /// than "has a `folderID`": a Browse source files its one-off picks into a
-    /// folder too, and a dozen unrelated songs from a feed are a dozen
-    /// downloads, not a record.
+    /// than "has a `folderID`": a playlist files its picks into a folder too,
+    /// and a dozen unrelated songs are a dozen downloads, not a record.
     let albumTitle: String?
     /// What the queue row should read *before* the download has resolved
     /// anything — the name and artist the list it was queued from already knew.
@@ -692,7 +691,7 @@ final class DownloadManager: ObservableObject {
     private func parkJobsThatNeverFinish() {
         var parked = 0
         for job in jobs where job.state == .queued && job.startAttempts >= Self.maxStartAttempts {
-            appLog("Not resuming \"\(job.title)\": started \(job.startAttempts) times without ever finishing. Retry it by hand from Search ▸ Download.",
+            appLog("Not resuming \"\(job.title)\": started \(job.startAttempts) times without ever finishing. Retry it by hand from the Download tab.",
                    level: .error, category: "Queue")
             job.state = .failed("Stopped after \(job.startAttempts) attempts that never finished — retry it when you're ready.")
             job.startAttempts = 0
@@ -1683,7 +1682,7 @@ final class DownloadManager: ObservableObject {
     }
 
     /// Returns an existing active folder with this name (so re-downloading a
-    /// playlist — or refreshing a Browse source — doesn't spawn duplicates),
+    /// playlist doesn't spawn duplicates),
     /// creating one if none matches. `fallback` names the folder when the name
     /// is blank.
     private func folder(named name: String, fallback: String) -> Folder {
@@ -1702,10 +1701,9 @@ final class DownloadManager: ObservableObject {
     ///
     /// Matching used to be name **plus parent**, because two artists can both
     /// have a "Greatest Hits" and each belongs under its own artist folder. But
-    /// the same record legitimately arrives from two places — Every Noise files
-    /// albums at the top level, a Browse source nests them inside the source's
-    /// own folder — so the strict test made a second copy of a record the
-    /// library already had, which is exactly the wrong answer when a download
+    /// the same record can legitimately arrive filed in two places (top level,
+    /// or nested inside another folder), so the strict test made a second copy
+    /// of a record the library already had, which is exactly the wrong answer when a download
     /// is being *resumed* after a crash. A same-named album anywhere in the
     /// library now counts too, provided its tracks agree on the artist this
     /// release names: that's the check the parent was standing in for, and it
@@ -1737,10 +1735,8 @@ final class DownloadManager: ObservableObject {
     /// Queues a whole release: one ordinary download per matched track, all
     /// filed into a folder named after the album, with the release's cover
     /// attached to that folder so it shows as a thumbnail in the Library's
-    /// folder list. A Browse source nests the album inside its own source
-    /// folder (everything from one source still stays together); the Every
-    /// Noise browser, which files single picks unfiled, gets a top-level album
-    /// folder. Re-downloading the same album reuses its folder rather than
+    /// folder list. Nested inside `insideFolderNamed` when given; otherwise a
+    /// top-level album folder. Re-downloading the same album reuses its folder rather than
     /// spawning a second one.
     @discardableResult
     /// Works out ahead of time which route will serve `url`, so the first
@@ -1822,10 +1818,8 @@ final class DownloadManager: ObservableObject {
         return album
     }
 
-    /// Enqueues a Browse download filed into a folder named after its source, so
-    /// everything pulled from one Browse source lands together (e.g. a
-    /// "Brian Eno" folder for a Discography source). Blank names fall back to a
-    /// generic "Browse" folder.
+    /// Enqueues a download filed into a folder of the given name (created if
+    /// need be). Blank names fall back to a generic "Browse" folder.
     func enqueue(urlString: String, mode: DownloadMode, browseFolderNamed folderName: String,
                  artworkURL: String? = nil,
                  knownTitle: String? = nil, knownArtist: String? = nil,
@@ -1834,14 +1828,6 @@ final class DownloadManager: ObservableObject {
         enqueue(urlString: urlString, mode: mode, folderID: folder.id, artworkURL: artworkURL,
                 knownTitle: knownTitle, knownArtist: knownArtist,
                 queuedTitle: queuedTitle, queuedArtist: queuedArtist)
-    }
-
-    /// The batch form of the above — a source's **Select** ▸ Download, whose
-    /// picks all file into that source's own folder.
-    func enqueueBatch(_ links: [QueuedLink], mode: DownloadMode, browseFolderNamed folderName: String) {
-        guard !links.isEmpty else { return }
-        let folder = folder(named: folderName, fallback: "Browse")
-        enqueueBatch(links, mode: mode, folderID: folder.id)
     }
 }
 

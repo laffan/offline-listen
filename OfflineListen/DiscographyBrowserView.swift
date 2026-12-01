@@ -7,7 +7,7 @@ import SwiftUI
 // the user searches that release — which is what keeps opening a big catalogue
 // instant instead of costing a search scrape per track up front. The same
 // shapes serve both providers (Spotify's live catalogue and the AI layout),
-// and they're Codable so a Browse source can persist its first pass.
+// and they're Codable so a first pass can be persisted (see `loadCached`).
 
 struct DiscographyTrackInfo: Identifiable, Codable, Hashable {
     let id: String
@@ -342,80 +342,6 @@ enum YouTubeTopTracks {
     }
 }
 
-/// The AI-laid-out catalogue (`DiscographyAgent`): albums with song names and
-/// a **Highlights** list on top, from one model call. With no ISRC or duration
-/// to gate on, a track resolves to the top result of a YouTube search — the
-/// same rule the old eager pipeline used, now paid per album on demand.
-struct AIDiscographyProvider: DiscographyProviding {
-    let artistName: String
-    let settings: AISettingsStore
-
-    /// `refreshing` has nothing to bypass here — the model is asked afresh
-    /// every time — so it is accepted and ignored.
-    func loadCatalogue(refreshing: Bool) async throws -> DiscographyCatalogue {
-        let discography = try await DiscographyAgent.layout(artist: artistName, settings: settings)
-
-        var sections: [DiscographySection] = []
-        if !discography.highlights.isEmpty {
-            sections.append(DiscographySection(title: "", releases: [
-                DiscographyRelease(id: "highlights",
-                                   name: DiscographyAgent.highlightsTitle,
-                                   year: "",
-                                   totalTracks: discography.highlights.count,
-                                   kind: .highlights,
-                                   tracks: trackInfos(discography.highlights,
-                                                      album: DiscographyAgent.highlightsTitle,
-                                                      idPrefix: "hl"))
-            ]))
-        }
-        // The model answers oldest-first; newest-first is how the Spotify
-        // catalogue reads, so match it (ties keep the model's order).
-        let ordered = discography.albums.enumerated().sorted { a, b in
-            let ya = a.element.year ?? Int.min
-            let yb = b.element.year ?? Int.min
-            return ya != yb ? ya > yb : a.offset < b.offset
-        }.map(\.element)
-        if !ordered.isEmpty {
-            sections.append(DiscographySection(title: "Albums", releases: ordered.enumerated().map { index, album in
-                DiscographyRelease(id: "album-\(index)-\(album.title)",
-                                   name: album.title,
-                                   year: album.year.map(String.init) ?? "",
-                                   totalTracks: album.tracks.count,
-                                   kind: .release,
-                                   tracks: trackInfos(album.tracks, album: album.title,
-                                                      idPrefix: "a\(index)"))
-            }))
-        }
-
-        return DiscographyCatalogue(artistName: artistName,
-                                    spotifyArtistID: nil,
-                                    sections: sections,
-                                    fetched: Date())
-    }
-
-    private func trackInfos(_ names: [String], album: String, idPrefix: String) -> [DiscographyTrackInfo] {
-        names.enumerated().map { index, name in
-            DiscographyTrackInfo(id: "\(idPrefix)-\(index)", name: name, artist: artistName,
-                                 albumName: album, durationMS: nil, isrc: nil)
-        }
-    }
-
-    func tracks(for release: DiscographyRelease) async throws -> [DiscographyTrackInfo] {
-        release.tracks ?? []
-    }
-
-    func youTubeURL(for track: DiscographyTrackInfo) async -> String? {
-        if let direct = track.youTubeURL { return direct }
-        let query = "\(track.artist) \(track.name)"
-        guard let videoID = await YouTubeSearchResolver.firstVideoID(matching: query) else {
-            appLog("No YouTube result for \"\(query)\" — skipping.",
-                   level: .warning, category: "Browse")
-            return nil
-        }
-        return BrowseHTTP.watchURL(forVideoID: videoID)
-    }
-}
-
 // MARK: - The browser
 
 /// One song, wherever it sits in the catalogue — what the song search matches
@@ -438,28 +364,6 @@ struct DiscographyFocus: Equatable {
     let token: UUID
 }
 
-/// Wiring for the browser header's **Add as Source** button: how to file the
-/// browsed artist into Browse, and whether an equivalent source is already
-/// there (the button then reads as a checkmark instead of adding a copy).
-/// Passed by the Every Noise push only — a Browse source's own screen *is*
-/// a source, so it passes nothing and shows no button.
-struct DiscographyAddSource {
-    var isAdded: () -> Bool
-    var add: () -> Void
-}
-
-/// The header's **Save for Later** button, beside Learn More and Add as
-/// Source: puts the artist on the Browse tab's bookmark list, to come back to
-/// without following them as a source. Same shape as `DiscographyAddSource`,
-/// with one difference — this one is a **switch**, so `toggle` both saves and
-/// unsaves and `isSaved` is read on every redraw (the page comes up filled in
-/// for an artist saved anywhere else). Passed only where the artist has an
-/// identity to save: the Every Noise push.
-struct DiscographySaveForLater {
-    var isSaved: () -> Bool
-    var toggle: () -> Void
-}
-
 /// The shared album-first discography screen: sections of release rows, each
 /// expandable to its track names, each searchable to match those tracks
 /// against YouTube in place — matched tracks light up with Download/Preview
@@ -469,26 +373,21 @@ struct DiscographySaveForLater {
 struct DiscographyBrowserView: View {
     let title: String
     let provider: any DiscographyProviding
-    /// Library folder new downloads file into — Browse sources pass their name
-    /// so everything from one source stays together. Nil leaves picks unfiled
-    /// (the Every Noise browser's single-track behaviour).
+    /// Library folder new downloads file into. Nil (every caller today) leaves
+    /// single-track picks unfiled; a **Download Album** still files its record
+    /// into a folder of its own.
     var downloadFolderName: String? = nil
-    /// Where a cached first pass comes from / goes to. Browse sources persist
-    /// theirs so re-opening doesn't re-run the fetch; Every Noise passes
-    /// neither and loads live, as it always has.
+    /// Where a cached first pass comes from / goes to, for a caller that wants
+    /// to persist one. Every caller today passes neither and loads live (the
+    /// Spotify provider keeps its own catalogue cache).
     var loadCached: (() -> DiscographyCatalogue?)? = nil
     var onFetched: ((DiscographyCatalogue) -> Void)? = nil
-    /// The header's Add as Source button (nil hides it — see the type).
-    var addSource: DiscographyAddSource? = nil
-    /// The header's Save for Later button (nil hides it — see the type).
-    var saveForLater: DiscographySaveForLater? = nil
     /// The song this artist was auditioned with on the way here — the Every
     /// Noise preview's track. It gets a row of its own above everything else,
     /// because it's the one song you already know you liked. Nil for a
     /// discography reached any other way.
     var exampleTrack: String? = nil
 
-    @EnvironmentObject private var browse: BrowseStore
 
     @State private var catalogue: DiscographyCatalogue?
     @State private var loadError: String?
@@ -589,7 +488,7 @@ struct DiscographyBrowserView: View {
             .task { await buildSongIndex() }
         }
         .sheet(item: $previewItem) { item in
-            BrowsePreviewView(item: item, mode: browse.downloadMode, queue: previewQueue)
+            BrowsePreviewView(item: item, mode: .audio, queue: previewQueue)
         }
         .sheet(isPresented: $showingBio) {
             ArtistBioSheet(artistName: catalogue?.artistName ?? title, bio: $bio)
@@ -802,9 +701,7 @@ struct DiscographyBrowserView: View {
 
     /// The page's masthead: the artist's portrait (when the catalogue carries
     /// one — Spotify does, the AI layout doesn't), their name in large type,
-    /// and up to three buttons — **Learn More** (the AI bio sheet), **Save for
-    /// Later** and **Add as Source**, the last two only where the caller
-    /// wired them up.
+    /// and **Learn More** (the AI bio sheet).
     private func artistHeader(_ catalogue: DiscographyCatalogue) -> some View {
         VStack(spacing: 12) {
             if let urlString = catalogue.artistImageURL, let url = URL(string: urlString) {
@@ -827,14 +724,7 @@ struct DiscographyBrowserView: View {
             Text(catalogue.artistName)
                 .font(.title.weight(.bold))
                 .multilineTextAlignment(.center)
-            // Three wide capsules don't fit across a phone. Stacking each
-            // icon over its label does — three squarish tiles on one line,
-            // which reads as a row of actions rather than a broken sentence.
-            HStack(spacing: 10) {
-                learnMoreButton
-                saveForLaterButton
-                addSourceButton
-            }
+            learnMoreButton
             cacheNote(catalogue)
         }
         .frame(maxWidth: .infinity)
@@ -892,82 +782,27 @@ struct DiscographyBrowserView: View {
         }
     }
 
-    /// Puts the artist on the Browse tab's Saved for Later list — the lighter
-    /// half of Add as Source: come back to them later without following them.
-    ///
-    /// A switch rather than a one-way action: it comes up already filled for
-    /// an artist who is on the list (saved anywhere — off the map, off a
-    /// search, off this page on an earlier visit), and tapping it again takes
-    /// them off. Add as Source stays one-way, because un-following a source
-    /// would throw away everything it has surfaced.
-    @ViewBuilder
-    private var saveForLaterButton: some View {
-        if let saveForLater {
-            let saved = saveForLater.isSaved()
-            headerButton(saved ? "Saved" : "Save for Later",
-                         systemImage: saved ? "bookmark.fill" : "bookmark",
-                         filled: saved) {
-                saveForLater.toggle()
-            }
-        }
-    }
-
-    /// Files the artist into Browse as a discography-mode Artist source.
-    /// `isAdded` reads the live source list, so the label flips to a checkmark
-    /// the moment the source exists (and shows as one from the start if it
-    /// already did).
-    @ViewBuilder
-    private var addSourceButton: some View {
-        if let addSource {
-            let added = addSource.isAdded()
-            headerButton(added ? "In Browse" : "Add as Source",
-                         systemImage: added ? "checkmark.circle.fill" : "plus.circle",
-                         tint: added ? .green : .accentColor,
-                         disabled: added) {
-                addSource.add()
-            }
-        }
-    }
-
-    /// One of the header's action tiles: the glyph over its label, in a
-    /// rounded box rather than a capsule (a capsule around a two-line stack
-    /// reads as a lozenge, not a button). They share a minimum width so the
-    /// row stays even however the labels change — "Saved" is half the length
-    /// of "Save for Later", and the row shouldn't shuffle when it flips.
-    ///
-    /// `filled` is the on state of a tile that's a switch: the same accent the
-    /// others wear as a tint, now as the whole background, which is what makes
-    /// "this is on" readable at a glance across a row of three.
-    @ViewBuilder
+    /// A header action tile: the glyph over its label, in a rounded box rather
+    /// than a capsule (a capsule around a two-line stack reads as a lozenge,
+    /// not a button).
     private func headerButton(_ title: String,
                               systemImage: String,
-                              tint: Color = .accentColor,
-                              filled: Bool = false,
-                              disabled: Bool = false,
                               action: @escaping () -> Void) -> some View {
-        let label = VStack(spacing: 5) {
-            Image(systemName: systemImage)
-                .font(.title3)
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(minWidth: 84)
-        .padding(.vertical, 6)
-
-        Group {
-            if filled {
-                Button(action: action) { label }
-                    .buttonStyle(.borderedProminent)
-            } else {
-                Button(action: action) { label }
-                    .buttonStyle(.bordered)
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.title3)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
+            .frame(minWidth: 84)
+            .padding(.vertical, 6)
         }
+        .buttonStyle(.bordered)
         .buttonBorderShape(.roundedRectangle(radius: 12))
-        .tint(tint)
-        .disabled(disabled)
+        .tint(.accentColor)
     }
 
     /// `refreshing` distinguishes the toolbar's Refresh (and Try Again) from
@@ -1022,7 +857,6 @@ private struct DiscographyReleaseRow: View {
     let onPreview: (BrowseItem, [BrowseItem]) -> Void
 
     @EnvironmentObject private var downloads: DownloadManager
-    @EnvironmentObject private var browse: BrowseStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackManager
 
@@ -1388,18 +1222,17 @@ private struct DiscographyReleaseRow: View {
 
     /// Queues one matched track — with its album art *and the catalogue's own
     /// title and artist* riding along, so the finished download wears both
-    /// rather than a YouTube video title. A Browse source files it into the
-    /// folder named after the source; the Every Noise browser's picks stay
-    /// unfiled.
+    /// rather than a YouTube video title. Filed into `downloadFolderName` when
+    /// there is one; otherwise it stays unfiled.
     private func enqueue(_ track: DiscographyTrackInfo, url: String) {
         let known = knownMetadata(for: track)
         let artworkURL = track.artworkURL ?? release.imageURL
         if let folder = downloadFolderName, !folder.isEmpty {
-            downloads.enqueue(urlString: url, mode: browse.downloadMode,
+            downloads.enqueue(urlString: url, mode: .audio,
                               browseFolderNamed: folder, artworkURL: artworkURL,
                               knownTitle: known.title, knownArtist: known.artist)
         } else {
-            downloads.enqueue(urlString: url, mode: browse.downloadMode,
+            downloads.enqueue(urlString: url, mode: .audio,
                               artworkURL: artworkURL,
                               knownTitle: known.title, knownArtist: known.artist)
         }
@@ -1506,7 +1339,7 @@ private struct DiscographyReleaseRow: View {
         // track — both pipeline slots, in parallel — discovering it. Costs
         // nothing once the route is known, and downloads nothing either way.
         if let first = tracks.compactMap({ matches[$0.id] }).first {
-            downloads.warmExtractionRoute(for: first, mode: browse.downloadMode)
+            downloads.warmExtractionRoute(for: first, mode: .audio)
         }
     }
 
@@ -1535,7 +1368,7 @@ private struct DiscographyReleaseRow: View {
                 if !picks.isEmpty {
                     downloads.enqueueAlbum(named: bulkFolderName,
                                            tracks: picks,
-                                           mode: browse.downloadMode,
+                                           mode: .audio,
                                            insideFolderNamed: downloadFolderName,
                                            artworkURL: release.imageURL)
                     // The per-track buttons follow suit, so a row doesn't offer
@@ -1558,12 +1391,10 @@ private struct DiscographyReleaseRow: View {
         }
     }
 
-    /// Wraps a matched track as a Browse item so the standard preview modal
-    /// can audition it. The item is ephemeral (its id lives in no store), and
-    /// every store call the modal makes is an id lookup, so nothing sticks.
+    /// Wraps a matched track as a transient `BrowseItem` so the standard
+    /// preview modal can audition it.
     private func browseItem(for track: DiscographyTrackInfo, url: String) -> BrowseItem {
-        BrowseItem(sourceID: UUID(),
-                   title: track.artist.isEmpty ? track.name : "\(track.artist) — \(track.name)",
+        BrowseItem(title: track.artist.isEmpty ? track.name : "\(track.artist) — \(track.name)",
                    detail: release.name,
                    url: url,
                    videoID: URLComponents(string: url)?.queryItems?.first(where: { $0.name == "v" })?.value,
@@ -1617,7 +1448,6 @@ private struct DiscographyExampleRow: View {
     let onPreview: (BrowseItem) -> Void
 
     @EnvironmentObject private var downloads: DownloadManager
-    @EnvironmentObject private var browse: BrowseStore
     @EnvironmentObject private var library: LibraryStore
 
     @State private var url: String?
@@ -1668,8 +1498,7 @@ private struct DiscographyExampleRow: View {
                     .accessibilityLabel("Download \(trackName)")
                 }
                 Button {
-                    onPreview(BrowseItem(sourceID: UUID(),
-                                         title: "\(artistName) — \(trackName)",
+                    onPreview(BrowseItem(title: "\(artistName) — \(trackName)",
                                          detail: "",
                                          url: url,
                                          videoID: URLComponents(string: url)?
@@ -1720,11 +1549,11 @@ private struct DiscographyExampleRow: View {
 
     private func enqueue(_ url: String) {
         if let folder = downloadFolderName, !folder.isEmpty {
-            downloads.enqueue(urlString: url, mode: browse.downloadMode,
+            downloads.enqueue(urlString: url, mode: .audio,
                               browseFolderNamed: folder, artworkURL: artworkURL,
                               knownTitle: trackName, knownArtist: artistName)
         } else {
-            downloads.enqueue(urlString: url, mode: browse.downloadMode,
+            downloads.enqueue(urlString: url, mode: .audio,
                               artworkURL: artworkURL,
                               knownTitle: trackName, knownArtist: artistName)
         }
@@ -1874,73 +1703,6 @@ private struct DiscographySongSearchView: View {
             }
         }
         .padding(.top, 8)
-    }
-}
-
-// MARK: - The Browse source wrapper
-
-/// A discography-mode Artist source's screen: the shared browser wired to the
-/// right provider (live Spotify catalogue or the AI layout), with the first
-/// pass persisted per source so re-opening doesn't re-run the fetch — the
-/// toolbar's refresh re-reads it. Downloads file into a folder named after
-/// the source, like every other Browse download.
-struct ArtistDiscographySourceView: View {
-    let sourceID: UUID
-
-    @EnvironmentObject private var browse: BrowseStore
-    @EnvironmentObject private var aiSettings: AISettingsStore
-    @EnvironmentObject private var spotifySettings: SpotifySettingsStore
-
-    private var source: BrowseSource? {
-        browse.sources.first { $0.id == sourceID }
-    }
-
-    var body: some View {
-        if let source {
-            switch source.artistSourceMode {
-            case .spotifyDiscography:
-                if let client = spotifySettings.client {
-                    browser(for: source,
-                            provider: SpotifyDiscographyProvider(client: client,
-                                                                 artistName: source.input,
-                                                                 aiSettings: aiSettings))
-                } else {
-                    ContentUnavailableViewCompat(
-                        title: "Spotify isn't set up",
-                        systemImage: "key",
-                        description: "This source reads the discography live from Spotify. Add credentials in Settings ▸ Spotify first."
-                    )
-                    .navigationTitle(source.name)
-                    .navigationBarTitleDisplayMode(.inline)
-                }
-            default:
-                browser(for: source,
-                        provider: AIDiscographyProvider(artistName: source.input,
-                                                        settings: aiSettings))
-            }
-        }
-    }
-
-    private func browser(for source: BrowseSource, provider: any DiscographyProviding) -> some View {
-        DiscographyBrowserView(
-            title: source.name,
-            provider: provider,
-            downloadFolderName: source.name,
-            loadCached: { browse.loadDiscographyCatalogue(for: source.id) },
-            onFetched: { browse.saveDiscographyCatalogue($0, for: source.id) })
-    }
-}
-
-extension AppPaths {
-    /// One saved first pass per discography-mode Artist source.
-    static var discographies: URL {
-        let url = documents.appendingPathComponent("Discographies", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
-
-    static func discographyCatalogue(for sourceID: UUID) -> URL {
-        discographies.appendingPathComponent("\(sourceID.uuidString).json")
     }
 }
 

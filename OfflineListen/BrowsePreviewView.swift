@@ -59,7 +59,6 @@ struct BrowsePreviewView: View {
             ?? 0
     }
 
-    @EnvironmentObject private var browse: BrowseStore
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackManager
@@ -67,9 +66,6 @@ struct BrowsePreviewView: View {
     @Environment(\.dismiss) private var dismiss
 
     @StateObject private var model = BrowsePreviewModel()
-    /// The artist just added via the selection menu's "Browse Artist" (drives
-    /// the confirmation alert).
-    @State private var addedArtist: String?
     /// The video-quality preference, remembered across previews. Changing it
     /// mid-preview restarts the download at the new quality.
     @AppStorage("previewVideoQuality") private var qualityRaw: String = VideoQuality.best.rawValue
@@ -111,7 +107,7 @@ struct BrowsePreviewView: View {
     private func configureModel() {
         model.configure(items: items, startAt: startIndex, mode: mode,
                         quality: quality, downloads: downloads,
-                        playback: playback, browse: browse)
+                        playback: playback)
     }
 
     var body: some View {
@@ -183,26 +179,17 @@ struct BrowsePreviewView: View {
         .onDisappear {
             model.teardown()
         }
-        .alert("Added to Browse",
-               isPresented: Binding(get: { addedArtist != nil },
-                                    set: { if !$0 { addedArtist = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Artist source \"\(addedArtist ?? "")\" was added and is refreshing in the background.")
-        }
     }
 
     private var titleBlock: some View {
         VStack(spacing: 4) {
             SelectableText(text: current.title,
                            style: .headline,
-                           maxLines: 2,
-                           onBrowseArtist: browseArtist)
+                           maxLines: 2)
             if !current.detail.isEmpty {
                 SelectableText(text: current.detail,
                                style: .caption,
-                               maxLines: 2,
-                               onBrowseArtist: browseArtist)
+                               maxLines: 2)
             }
         }
         .padding(.horizontal)
@@ -252,15 +239,6 @@ struct BrowsePreviewView: View {
                     .monospacedDigit()
             }
         }
-    }
-
-    /// The selection menu's "Browse Artist": adds an Artist source for the
-    /// selected text and kicks off its first refresh, exactly like typing it
-    /// into the add-source sheet.
-    private func browseArtist(_ text: String) {
-        let source = browse.addSource(kind: .artist, name: "", input: text)
-        Task { await browse.refresh(source) }
-        addedArtist = text
     }
 
     @ViewBuilder
@@ -360,7 +338,6 @@ struct BrowsePreviewView: View {
         HStack(spacing: 12) {
             Button(role: .destructive) {
                 model.markDiscardedAndCleanUp()
-                browse.markDiscarded(current)
                 dismiss()
             } label: {
                 Label("Discard", systemImage: "xmark")
@@ -398,7 +375,6 @@ struct BrowsePreviewView: View {
         if let replaces {
             library.replaceTrack(originalID: replaces.id, with: track.id)
         }
-        browse.markSaved(saved)
         if wasPlaying, let live = library.track(withID: track.id) {
             // Re-read from the library: a replacement has taken the original's
             // name and place by now, and handing the player the pre-swap copy
@@ -436,19 +412,13 @@ enum SelectableTextStyle {
 
 #if canImport(UIKit)
 
-/// Selectable text for the preview modal, backed by a non-editable
-/// `UITextView` because SwiftUI's `Text` offers no way to extend its selection
-/// menu. Selecting text adds a **Browse Artist** action alongside the system
-/// ones — handing the selection (an artist name in a title like
-/// "Ali Farka Touré — Savane") to `onBrowseArtist`.
+/// Selectable text for the preview modal (so a title or artist can be copied),
+/// backed by a non-editable `UITextView` so it can wrap to a line limit and
+/// still be selected.
 struct SelectableText: UIViewRepresentable {
     let text: String
     let style: SelectableTextStyle
     let maxLines: Int
-    let onBrowseArtist: @MainActor (String) -> Void
-
-    private var font: UIFont { style.font }
-    private var color: UIColor { style.color }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -461,16 +431,14 @@ struct SelectableText: UIViewRepresentable {
         view.textContainer.maximumNumberOfLines = maxLines
         view.textContainer.lineBreakMode = .byTruncatingTail
         view.textAlignment = .center
-        view.delegate = context.coordinator
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
         view.text = text
-        view.font = font
-        view.textColor = color
-        context.coordinator.onBrowseArtist = onBrowseArtist
+        view.font = style.font
+        view.textColor = style.color
     }
 
     /// Non-scrolling UITextViews don't self-size cleanly inside SwiftUI;
@@ -480,47 +448,15 @@ struct SelectableText: UIViewRepresentable {
         let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         return CGSize(width: width, height: size.height)
     }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onBrowseArtist: onBrowseArtist)
-    }
-
-    final class Coordinator: NSObject, UITextViewDelegate {
-        var onBrowseArtist: @MainActor (String) -> Void
-
-        init(onBrowseArtist: @escaping @MainActor (String) -> Void) {
-            self.onBrowseArtist = onBrowseArtist
-        }
-
-        func textView(_ textView: UITextView,
-                      editMenuForTextIn range: NSRange,
-                      suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard range.length > 0,
-                  let text = textView.text,
-                  let selectedRange = Range(range, in: text) else { return nil }
-            let selected = String(text[selectedRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !selected.isEmpty else { return nil }
-
-            let browseArtist = UIAction(title: "Browse Artist",
-                                        image: UIImage(systemName: "music.mic")) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.onBrowseArtist(selected)
-                }
-            }
-            return UIMenu(children: suggestedActions + [browseArtist])
-        }
-    }
 }
 
 #else
 
-/// The AppKit twin: a non-editable `NSTextView` whose right-click menu grows a
-/// **Browse Artist** item whenever there's a selection.
+/// The AppKit twin: a non-editable, selectable `NSTextView`.
 struct SelectableText: NSViewRepresentable {
     let text: String
     let style: SelectableTextStyle
     let maxLines: Int
-    let onBrowseArtist: @MainActor (String) -> Void
 
     func makeNSView(context: Context) -> NSTextView {
         let view = NSTextView()
@@ -532,7 +468,6 @@ struct SelectableText: NSViewRepresentable {
         view.textContainer?.maximumNumberOfLines = maxLines
         view.textContainer?.lineBreakMode = .byTruncatingTail
         view.alignment = .center
-        view.delegate = context.coordinator
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
@@ -544,7 +479,6 @@ struct SelectableText: NSViewRepresentable {
         // Re-assert alignment: setting `string` resets the typing attributes,
         // so without this the second render draws left-aligned.
         view.alignment = .center
-        context.coordinator.onBrowseArtist = onBrowseArtist
     }
 
     /// Same story as UIKit's: a non-scrolling text view won't self-size inside
@@ -557,43 +491,6 @@ struct SelectableText: NSViewRepresentable {
         layoutManager.ensureLayout(for: container)
         let height = layoutManager.usedRect(for: container).height
         return CGSize(width: width, height: height)
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onBrowseArtist: onBrowseArtist)
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var onBrowseArtist: @MainActor (String) -> Void
-        private var selected = ""
-
-        init(onBrowseArtist: @escaping @MainActor (String) -> Void) {
-            self.onBrowseArtist = onBrowseArtist
-        }
-
-        func textView(_ view: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
-            let range = view.selectedRange()
-            guard range.length > 0,
-                  let text = view.string as NSString?,
-                  range.location + range.length <= text.length else { return menu }
-            selected = text.substring(with: range)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !selected.isEmpty else { return menu }
-
-            menu.addItem(.separator())
-            let item = NSMenuItem(title: "Browse Artist",
-                                  action: #selector(browseSelection), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-            return menu
-        }
-
-        @objc private func browseSelection() {
-            let selection = selected
-            Task { @MainActor [weak self] in
-                self?.onBrowseArtist(selection)
-            }
-        }
     }
 }
 
@@ -659,7 +556,6 @@ final class BrowsePreviewModel: ObservableObject, RemoteAudioSource {
     // them holds this model back (`PlaybackManager` keeps its borrower weak).
     private var downloads: DownloadManager?
     private var playback: PlaybackManager?
-    private var browse: BrowseStore?
     private var started = false
 
     private var media: ExtractedMedia?
@@ -707,7 +603,7 @@ final class BrowsePreviewModel: ObservableObject, RemoteAudioSource {
     /// preview that's already going.
     func configure(items: [BrowseItem], startAt: Int, mode: DownloadMode,
                    quality: VideoQuality, downloads: DownloadManager,
-                   playback: PlaybackManager, browse: BrowseStore) {
+                   playback: PlaybackManager) {
         guard !isConfigured else {
             adopt(items: items, startAt: startAt)
             return
@@ -719,7 +615,6 @@ final class BrowsePreviewModel: ObservableObject, RemoteAudioSource {
         self.quality = quality
         self.downloads = downloads
         self.playback = playback
-        self.browse = browse
         appLog("Preview queue: \(items.count) track(s), starting at \(self.index + 1).",
                level: .debug, category: "Browse")
     }
@@ -802,9 +697,8 @@ final class BrowsePreviewModel: ObservableObject, RemoteAudioSource {
         startCurrent()
     }
 
-    /// Drops whatever is in flight and starts the entry at `index`: mark it
-    /// previewed (so a list walked hands-off still fills in its breadcrumbs),
-    /// fetch its cover for the lock screen, then run it through the pipeline.
+    /// Drops whatever is in flight and starts the entry at `index`: fetch its
+    /// cover for the lock screen, then run it through the pipeline.
     private func startCurrent() {
         // Both of these are "can't happen" — the modal configures before it
         // ever calls in, and the queue is never empty — but a silent return
@@ -819,7 +713,6 @@ final class BrowsePreviewModel: ObservableObject, RemoteAudioSource {
             return
         }
         reset()
-        browse?.markPreviewed(item)
         loadArtwork(for: item)
         playback?.remoteAudioDidChange(self)
 
