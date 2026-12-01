@@ -1,6 +1,6 @@
 # Every Noise at Once — one-time scraper
 
-Feeds the app's in-app **Every Noise browser** (the globe button in Browse).
+Feeds the app's in-app **Every Noise browser** (the Search tab).
 This is a modernized descendant of
 [laffan/everynoise-scrape](https://github.com/laffan/everynoise-scrape): the
 original is a set of Python 2 notebooks from 2016 that captured only artist

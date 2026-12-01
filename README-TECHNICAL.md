@@ -1,0 +1,350 @@
+# Offline Listen — technical reference
+
+For developers and coding agents. What the app does for a person is in
+[README.md](README.md); this file covers how it is built, the invariants that
+keep it working, and the traps that have already been hit. Code comments carry
+the long-form reasoning; this is the map.
+
+## Read first
+
+- **No Xcode toolchain in cloud sessions.** The project has been authored on
+  Linux and cannot be compiled or run there. Verify changes by reading and
+  grepping: check every call site of anything renamed or removed, and keep the
+  `#if os(macOS)` / `#if os(iOS)` branches compiling on both sides.
+- **`project.pbxproj` is edited by hand.** Adding or removing a source file
+  means touching four places: the `PBXBuildFile` entry, the `PBXFileReference`,
+  the group's `children`, and the target's Sources build phase. IDs are fixed
+  24-hex strings (`1A…` file refs, `1B…` build files). Prefer adding code to an
+  existing file when it belongs there.
+- **Deployment targets:** iOS app 16.0, widget extension 17.0, native macOS
+  14.0, watchOS app. Code uses iOS 16 APIs, e.g. the single-argument
+  `.onChange(of:) { new in }`.
+- **Tab roots have no navigation bar** (`.toolbar(.hidden, for: .navigationBar)`);
+  a screen names itself in its own content where needed (Recent and Watch use a
+  large-title `Text`). Pushed screens bring their own bar.
+- **Keep both READMEs current** when a feature changes: user-facing behaviour
+  in `README.md`, mechanics here.
+- Commit messages are a plain-sentence title plus prose body; see `git log`.
+
+## Targets
+
+| Target | Folder | Notes |
+|---|---|---|
+| OfflineListen (iOS 16 + native macOS 14) | `OfflineListen/` | One multiplatform target. Mac is **not** Catalyst and **not** sandboxed. |
+| OfflineListenWidget (iOS 17) | `OfflineListenWidget/` | Home-screen widget **and** the lock-screen Live Activity views. |
+| ShareExtension | `ShareExtension/` | Stashes a shared URL in the App Group and opens `offlinelisten://import`. |
+| OfflineListenWatch | `OfflineListenWatch/` | Offline audio player + remote for the phone. |
+
+Shared wire-format files compiled into more than one target so the two sides
+can't drift: `WatchManifest.swift` (phone + watch), `WidgetShared.swift` and
+`LockScreenPlayerShared.swift` (app + widget), `SharedInbox.swift` (app +
+share extension). App Group: `group.com.offlinelisten.app`.
+
+Swift packages: **YouTubeKit** (`b5i/YouTubeKit`, from 2.8.0) — native YouTube
+extractor; **YoutubeDL-iOS** (`kewlbear/YoutubeDL-iOS`, `main`) — embedded
+Python + yt-dlp for iOS (no macOS slice; every `canImport(YoutubeDL)` /
+`canImport(PythonKit)` branch compiles out on the Mac). PythonKit is a
+transitive dependency; the forced-client recovery needs it importable.
+
+## UI structure
+
+`RootView.swift` owns the `TabView`: **Search, Download, Library, Recent,
+Settings**. There is no Player tab.
+
+- **Player** — `PlayerView`, presented as a `fullScreenCover` (a `.sheet` on
+  macOS) by tapping the mini player, by a lock-screen tap
+  (`AppRouter.pendingPlayer`), or after a track starts from a list (`onPlay`).
+  Swipe-down or the top chevron calls `returnToPlayContext()`.
+- **Mini player** — `MiniPlayerBar`, attached per tab with `.miniPlayerBar`
+  as a bottom safe-area inset *outside* each tab's `NavigationStack`. UIKit
+  containers inside the stack don't see that inset, so every scrollable screen
+  must apply `.miniPlayerClearance()`; screens that ignore the bottom safe area
+  (the noise maps) read `\.miniPlayerHeight` and pad themselves.
+- **Search** — `SearchView` (`BrowseView.swift`) is just the Every Noise
+  browser (`EveryNoiseView`) in its own stack.
+- **Download** — `DownloadView`: link/search field, Audio/Video toggle, queue
+  (album jobs fold into one group). The tab badge counts active + queued jobs.
+- **Library** — `LibraryTabView` (in `RootView.swift`) holds `LibraryView`
+  (kept alive in a `ZStack`) and, when `AppRouter.libraryShowsWatch` is set,
+  `WatchLibraryView`. `LibraryView` has the audio/video toggle
+  (`@AppStorage("libraryMedia")`), the Folders/Random/All strip (hidden while
+  Folders is in cover view or bulk-selecting), search, and pushes
+  `LibraryRoute`s. Video is `VideoLibraryView`.
+- **Watch view** — reached by long-pressing the Library tab icon.
+  `TabBarLongPress` (iOS only) finds the `UITabBarController` under the window
+  and adds a `UILongPressGestureRecognizer` to its `UITabBar` that only begins
+  over item index `RootView.libraryTabIndex` (**2 — update it if tabs are
+  reordered**). The item frame comes from the bar's `*TabBarButton` controls,
+  falling back to dividing the bar evenly. A SwiftUI overlay draws the popup;
+  releasing on it or tapping it switches views. Re-tapping the selected Library
+  tab returns to the library (custom selection `Binding`; the setter fires on
+  re-taps). Not available on macOS.
+- **Recent** — `RecentView` / `RecentTracksView` (`FolderView.swift`):
+  Pinned, Recent (play log), Added (`LibraryStore.addedTracks`: active
+  non-video tracks by `dateAdded` desc), Ignored (snapshot per visit).
+- **Settings** — `SettingsView`, with the Log (`LogView`) pushed from it.
+
+### Where a track was started (Player swipe-down)
+
+`playback.onStart` fires inside `PlaybackManager.play` before the calling
+screen opens the Player; `RootView` uses it to stamp `AppRouter.playContext`
+from the selected tab (`.search`, `.download`, `.library(LibraryPlace)`,
+`.watch`, `.recent(RecentTab)`). Starts made while the Player is up don't
+re-stamp. `LibraryView` and `RecentView` keep `router.libraryPlace` /
+`router.recentTab` current. On swipe-down the root sets
+`pendingLibraryPlace` / `pendingRecentTab` and switches tab, marking it a
+*return* so `router.noteVisit` doesn't count it: a *visit* deals Random a new
+hand and retakes the Ignored snapshot; a return keeps the one playing. Only
+flag `returning` when the selection actually changes.
+
+### Deep links
+
+`WidgetDeepLink` (`WidgetShared.swift`) builds/parses `offlinelisten://`
+`genre?key=`, `artist?genre=&id=` (or `?spotify=&name=`), `track?id=`,
+`player`, `recent`. `AppRouter.handle` parks them; `RootView` switches tab /
+plays / opens the Player, and the Every Noise browser opens a browse target
+once its genre index has loaded. Anything unrecognised (`import`) falls
+through to draining `SharedInbox`.
+
+## Source map (`OfflineListen/`)
+
+| Area | Files |
+|---|---|
+| App + routing | `OfflineListenApp.swift` (stores, env objects, scene phase), `RootView.swift` (tabs, Player cover, long press, `LibraryTabView`), `WidgetBridge.swift` (widget snapshot writer, `AppRouter`, `PlayContext`, `LibraryPlace`) |
+| Models + library | `Models.swift` (`Track`, `Folder`, enums, `AppPaths`, `VideoQualityChooser`), `LibraryStore.swift` (library/folders persistence, memoized derived lists, recents/pins/last-played, albums/mixtapes, trim, watch flags) |
+| Library UI | `LibraryView.swift` (library screen, shared track-row menus, Find Alternative), `FolderView.swift` (folder detail, Random, Recent), `VideoLibraryView.swift`, `WatchFolderView.swift` (`WatchFolderView`, `WatchLibraryView`), `AlbumViews.swift`, `MixtapeViews.swift` |
+| Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
+| Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
+| Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks), `DownloadView.swift` |
+| Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
+| Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
+| Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
+| AI | `AnthropicClient.swift`, `AISettings.swift` (Keychain), `AIOrganizer.swift` (music/podcast + clean title/artist), `DiscographyAgent.swift` (Top 10 names) |
+| Every Noise | `EveryNoiseData.swift` (dataset store, shard LRU, `ENArtistIndex`, preview player), `EveryNoiseView.swift` (browser, genre page, artist bar, `ENDiscographyView`), `NoiseMapView.swift` / `NoiseMapViewMac.swift`, `EveryNoiseUpdates.swift` (opt-in harvest), `EveryNoiseData/` (bundled data) |
+| Discography + preview | `DiscographyBrowserView.swift` (album-first catalogue browser, Spotify provider, song search, artist bio), `BrowsePreviewView.swift` (listen-first modal + `BrowsePreviewModel`), `BrowseModels.swift` (`BrowseItem`), `BrowseFetchers.swift` (`BrowseHTTP`, `YouTubeSearchResolver`), `BrowseTrackStatusButton.swift` |
+| Sync + watch | `LocalSync.swift`, `WatchSync.swift`, `WatchManifest.swift` |
+| Misc | `SettingsView.swift`, `LogView.swift`, `Logger.swift` (`LogStore`, `DiagnosticLogFile`), `SharedInbox.swift`, `WidgetShared.swift`, `Platform.swift` (UIKit/AppKit shims, `ImageCache`, `BackgroundActivity`) |
+
+## Persistence
+
+All app data is local; the iOS app uses `Documents/` (`AppPaths`).
+
+| File / dir | Holds |
+|---|---|
+| `library.json`, `folders.json` | Tracks and folders (folder style, `isAlbum`, user order). |
+| `downloads.json` | Queue history (500 most recent) **and** unfinished jobs, written at enqueue. |
+| `recents.json`, `recent-pins.json`, `last-played.json` | Play log (200), pins, per-track last-played date (Ignored list). |
+| `watched-videos.json` | Videos played to the end. |
+| `everynoise-history.json` | Browser visit log (200). |
+| `spotify-catalogue.json` | Spotify metadata cache — kept indefinitely. |
+| `sync-roots.json`, `sync-manifest.json`, `sync-pending.json`, `Synced/<root>/` | Local sync roots, import stamps, export journal, replica copies. |
+| `Artwork/`, `FolderArtwork/`, `MixtapeCovers/`, `Subtitles/` | Per-track/folder art, mixtape covers, `.vtt` captions. |
+| `EveryNoiseUpdates/` | Harvested dataset additions (JSONL). |
+| `diagnostics.log`, `diagnostics-previous.log` | Synchronous mirror of the Log, rolled at launch. |
+
+Older builds may have left `browse.json`, `Discographies/` and
+`saved-for-later.json` (removed features); nothing reads them.
+
+## Download pipeline
+
+```
+link ─► CompositeExtractor (Vimeo → YouTubeKit → yt-dlp) ─► AudioStreamDownloader / HLSDownloader
+     ─► (VideoMerger | VideoAudioExtractor) ─► MediaVerifier ─► library ─► art / chapters / subtitles / AI (best-effort)
+```
+
+- **Queue** (`DownloadManager`): two concurrent slots; newest-first list,
+  oldest-first execution. Multi-link actions use `enqueueBatch` (one mutation
+  — a per-link loop crashed `List` diffing). Unfinished jobs persist and
+  resume at launch; each start is counted *before* work begins and a job is
+  failed after three starts with no verdict (crash-loop guard). A background
+  assertion runs while working and a `BGProcessingTask` is scheduled on
+  backgrounding. `enqueueAlbum` files a release into one folder in tracklist
+  order with catalogue titles/artists/cover, reuses an existing same-named
+  album, and queues only missing tracks.
+- **Extractors** sit behind `MediaExtractor`; `canHandle` lets the composite
+  skip ones that don't apply; cancellation never triggers a fallback.
+  yt-dlp canonicalises YouTube URLs, gives the default path 60 s (90 s off
+  YouTube), then `extractViaForcedClients` tries player clients one by one
+  (audio leads with `android_vr`, video with `tv` for higher-resolution H.264;
+  `ios` is last — its formats need a PO token this app can't mint). A gated audio stream falls back to the same
+  client's muxed mp4 first.
+- **`ExtractionMemory`** (session-only, never persisted): rests YouTubeKit
+  after repeated URL-less responses, re-sorts clients by what has worked,
+  skips the default yt-dlp resolve after repeated opening-chunk rejections
+  (re-probing every eighth job). `warmExtractionRoute` learns the route with
+  two-byte range requests while a discography is on screen.
+- **`PythonGate`** serialises *every* interpreter call app-wide (concurrent
+  calls crash). It is release-on-completion, so a timed-out extraction still
+  holds it. Errors leaving the gate are flattened to `InterpreterError` strings
+  while it is held (`PythonError` touches the interpreter). Never use
+  PythonKit's trapping APIs on the download path (`Python.import` is `try!`;
+  use `attemptImport` / `.throwing`). Call
+  `PythonBridge.ensurePythonRunning()` before any code that might be the first
+  to touch Python (chapters, playlists) — an uninitialised interpreter kills
+  the process. Each attempt closes its `YoutubeDL`, clears the log buffer and
+  runs a GC pass (`PythonBridge.Memory`); log entries are clipped to 2,000
+  chars.
+- **JS runtime**: `JSChallengeSolver` (yt-dlp-ejs scripts in JavaScriptCore)
+  and `POTokenMinter` (BotGuard in a hidden `WKWebView`) register as yt-dlp
+  providers lazily, once Python has been bootstrapped and is idle. Both are
+  best-effort. Plan: `docs/JS-RUNTIME-PLAN.md`.
+- **`AudioStreamDownloader`**: 5 MB byte ranges with backoff; on 403/410/416
+  the URL is re-resolved via the job's refresher and resumed at its offset; a
+  rejection before the first byte gets one refresh then fails as
+  `streamRejectedAtStart` (moves to the next client); short bodies are
+  retried, never saved truncated.
+- **Formats**: audio is `.m4a` (or a raw mp3/aac/wav/aiff), else extracted
+  from the smallest muxed mp4. Video is H.264/HEVC only (`PlayableVideoCodec`;
+  AV1/VP9 don't decode), muxed with `VideoMerger`. HLS-only sources are joined
+  as fMP4 by `HLSDownloader` (no MPEG-TS, no segmented DASH, no live).
+- **Resolution picker**: asked once per hand-queued video *after* extraction,
+  from the renditions actually offered (`VideoQualityChooser`, memoized per
+  URL for 10 min, one prompt at a time, 2-minute timeout). Batches use the last
+  choice. The sheet is presented from `RootView` (and from inside the Player
+  cover while it is up).
+- **`MediaDuration`** reads a file's length twice (container and decoded
+  frames) to catch AVFoundation's HE-AAC/SBR ~2× over-read; the recorded
+  duration wins over a container that claims far more.
+- **Diagnostics**: categories (`Queue`, `Browse`, `Player`, `Subtitles`,
+  `Widget`, …), `diagnosticHint(for:)` lines, one `Failure class:` line per
+  failed job, captured yt-dlp logger output, auto-refresh of a stale yt-dlp
+  module once per session.
+- **Mac**: `MacYtDlp` runs a real `yt-dlp` binary (Application Support copy →
+  Homebrew/system → bundled `Contents/Helpers/yt-dlp` from
+  `tools/embed-ytdlp.sh`). Needs the non-sandboxed target. `tools/install-macos.sh`
+  builds and installs the Mac app.
+
+Post-download extras are best-effort and never fail a job: `ArtworkFetcher`
+(cover URL carried on the job), `ChapterFetcher`, `SubtitleFetcher` (watch
+page `captionTracks` first, yt-dlp second; only if the module is already
+present), `AIOrganizer` (skipped when the catalogue already named the track).
+
+## Playback
+
+- `PlaybackManager.play(_:in:restrictToCategory:)`: aggregated lists keep
+  autoplay within the started media category; curated lists (folders, pins,
+  Random, Added, Ignored) pass `false` and play straight through.
+- **Autoplay robustness**: items are swapped in without a nil gap; audio
+  session interruptions and route changes are handled; rate and item status
+  are observed; a watchdog on a `.common`-mode timer treats a frozen playhead
+  as the end (by either duration) or a stall, but stands down until the item
+  is `.readyToPlay`. The advance is claimed once per track. Track changes run
+  under a `BackgroundActivity`. Reasons are logged under `Player`.
+- **Lock screen**: songs/videos get next/previous; podcasts get ±15/30 (iOS
+  shows one pair). A `RemoteAudioSource` (the preview modal) can borrow
+  now-playing and the remote commands; all external transports (lock screen,
+  watch, Live Activity) go through the `remote…` methods so they drive
+  whatever is audible.
+- **Live Activity** (iOS 17): back 15 / forward 30, previous/next names,
+  Recent, Close while paused. Buttons are `AudioPlaybackIntent`s running in
+  the app. iOS is reported to drop updates from an app whose only background
+  work is audio, so the content state carries the track after next and a
+  stale date at track end, letting the view shift names without an update.
+  Ended on `willTerminate` and at every launch. Unverified on a device.
+- **Video**: `AVPlayerViewController` for the picture, the app's own
+  transport. Captions are drawn by the app (`SubtitleOverlay`, 5 Hz clock with
+  the 2 Hz ticker as fallback; its container must be a `ZStack`, not a
+  `Group`, or the clock oscillates).
+
+## Spotify
+
+Client Credentials only (public metadata). Credentials in the Keychain.
+
+- `SpotifyRateLimiter`: every request claims a slot in a rolling 30 s window
+  (cap 30). A 429's `Retry-After` is recorded globally, persisted per client
+  id, and honoured before sending; repeated 429s back off exponentially. A
+  `Retry-After` over 15 minutes is an **endpoint daily cap** (seen on
+  `/artists/{id}/albums`) and is recorded against that endpoint only; new
+  credentials don't clear it.
+- `SpotifyMetadataCache` keeps artist lookups, release lists and tracklists
+  forever; only the artist page's Refresh and Settings' Clear Artist Cache
+  read past it.
+- The release list is walked in two budgeted passes
+  (`SpotifyClient.catalogueGroups`: albums 100, singles + compilations 60),
+  and the page says when a catalogue was cut short; `limit=50` is tried once
+  per client id and dropped if refused; tracklists use `/albums?ids=` (20 per request) and ISRCs one
+  `/tracks?ids=` sweep. `SpotifyUsageMeter` counts the day's requests.
+- Matching (`SpotifyResolver`): ISRC search first, then `"artist - title"`
+  with a ±15 s duration gate; at most 200 tracks per paste.
+
+## Every Noise browser
+
+- Data in `OfflineListen/EveryNoiseData/` (folder reference): `genres.json`
+  index, `genres/<key>.z` raw-DEFLATE JSON shards (inflated on demand, small
+  LRU), `artists.idx.z` (flat, case-folded, popularity-ordered; inflated once
+  to Caches and memory-mapped by `ENArtistIndex` for byte-scan search). Built
+  by `tools/everynoise/` — see its README.
+- `NoiseMapView` is a virtualised `UIScrollView` with a spatial grid and
+  recycled labels; the site's y axis is flipped once at layout.
+- **Sharp edge**: `navigationDestination` content is hosted by the stack, so
+  pushed screens don't inherit environment objects injected inside the
+  browser — pass `store` / `player` explicitly.
+- Bottom bars (scan transport, artist bar) measure themselves and pad by
+  `\.miniPlayerHeight`; the maps inset by the larger of the two.
+- The artist bar's **+** and the scan's **+** open `ENDiscographyView`
+  (Spotify) and only appear with credentials.
+- `ENUpdateStore` (opt-in): one Spotify request per genre visit, max 150/day,
+  ≥20 s apart, 30-day per-genre cooldown, dropped during any 429 window.
+  Harvested artists are drawn immediately, underlined, at positions hashed the
+  same way `merge_updates.py` does.
+
+## Library internals
+
+- `LibraryStore` memoizes derived state (active tracks, archived-folder
+  closure, per-folder counts/lists, search keys, `addedTracks`, …); caches are
+  dropped by `didSet` on `tracks` / `folders`. Search compares pre-folded keys
+  (case/diacritic-insensitive); typing is debounced 150 ms. Views bind a
+  computed list to a local before `ForEach` (rows receive the whole list as
+  their queue).
+- Covers are decoded to row size through `TrackArtwork.thumbnail` /
+  `FolderArtwork.thumbnail` into a bounded `ImageCache`.
+- Folders nest; **albums** (`isAlbum`, square cover copied onto every song,
+  `commonArtist` credit-splitting rule drives the artist line and
+  Discography row) and **mixtapes** (non-destructive crop + font/colour/tape
+  style; childless only) are folder flavours. Delete asks folder-only vs
+  folder-and-tracks.
+- **Local sync** (`LocalSync.swift`): several roots via security-scoped
+  bookmarks, one marked as upload location. Files are copied into
+  `Documents/Synced/<root>/` (never played in place). The importer compares
+  size/mtime stamps against the manifest using coordinated reads; the exporter
+  drains the journal, and reconciliation waits while exports are pending.
+  Albums/mixtapes round-trip through `tracks.json` + `cover.jpg` (+ hidden
+  `.mixtapedata/` for mixtape style); records are adopted only when they
+  changed remotely. Only playable types import.
+
+## Watch app
+
+Phone → watch over WatchConnectivity: the manifest via
+`updateApplicationContext`; files via `transferFile` or, when reachable, a
+resumable chunked stream (whichever finishes first wins). The watch prunes
+what the manifest drops and sends `clearAll`. While the phone plays and the
+watch doesn't, the watch's Listen pane is a remote (`RemoteNowPlaying` /
+`RemoteCommand`). Phone UI: the Library's Watch view.
+
+## Widget and share extension
+
+The widget reads only `widget-snapshot.json` in the App Group, written by
+`WidgetBridge` (songs from the play log, genres/artists from the visit log,
+four of each, deduplicated, reload only on change; timeline policy `.never`).
+Small and lock-screen sizes have one tap target (the song). The share
+extension only stashes URLs; the app drains them with `enqueueLinks`.
+
+## Building
+
+1. Open `OfflineListen.xcodeproj`; Xcode resolves the two packages.
+2. Set the Team on every target. The app, widget and share extension need the
+   App Group `group.com.offlinelisten.app` (change it in all three
+   entitlements and `SharedInbox.appGroup` together). Bundle ids default to
+   `com.offlinelisten.app` and children; keep the watch's
+   `WKCompanionAppBundleIdentifier` equal to the app's id.
+3. iOS: the first yt-dlp download fetches the Python module (tens of MB).
+   Mac: run `tools/install-macos.sh`, or the OfflineListen scheme with the My
+   Mac destination.
+
+## Unverified or fragile
+
+- Live Activity updates while locked and its buttons on a locked phone.
+- `TabBarLongPress` depends on UIKit's tab-bar view tree; on an unrecognised
+  layout it falls back to equal-width items (exact for the centre item).
+- YouTube gating changes frequently: client order, PO tokens and the JS
+  solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.
