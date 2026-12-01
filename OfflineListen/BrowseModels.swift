@@ -56,3 +56,13 @@ struct BrowseItem: Identifiable, Hashable {
         return (title: title, artist: standIn)
     }
 }
+
+extension AppPaths {
+    /// Scratch directory for preview downloads (separate from the download
+    /// queue's work dir so an in-flight job can't clobber a playing preview).
+    static var previews: URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("previews", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+}

@@ -93,6 +93,36 @@ enum BrowseHTTP {
     }
 }
 
+extension String {
+    /// Decodes the handful of named HTML entities pages actually use, plus
+    /// numeric character references (`&#233;`, `&#xE9;`). Used on attribute
+    /// values scraped out of HTML (Vimeo's `data-config-url`).
+    var decodedHTMLEntities: String {
+        guard contains("&") else { return self }
+        var result = self
+        let named: [String: String] = [
+            "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
+            "&apos;": "'", "&#39;": "'", "&nbsp;": " ",
+        ]
+        for (entity, character) in named {
+            result = result.replacingOccurrences(of: entity, with: character)
+        }
+        while let range = result.range(of: "&#x?[0-9a-fA-F]+;", options: .regularExpression) {
+            let token = String(result[range])
+            let digits = token.dropFirst(2).dropLast()
+            let scalar: UInt32?
+            if digits.hasPrefix("x") || digits.hasPrefix("X") {
+                scalar = UInt32(digits.dropFirst(), radix: 16)
+            } else {
+                scalar = UInt32(digits)
+            }
+            let replacement = scalar.flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? ""
+            result = result.replacingCharacters(in: range, with: replacement)
+        }
+        return result
+    }
+}
+
 /// One organic result scraped off a YouTube search page: enough to show a
 /// pickable row (title + channel) and to build the watch URL.
 struct YouTubeSearchResult: Identifiable, Hashable {
