@@ -241,7 +241,7 @@ struct VideoRendition: Identifiable, Hashable {
     /// the same height distinct.
     let id: String
     let height: Int
-    /// "H.264" / "HEVC" — spelled for a person, not a codec string.
+    /// "H.264" / "HEVC" / "AV1" — spelled for a person, not a codec string.
     let codec: String
     /// True when this stream carries no sound and the app will download the
     /// best audio alongside it and mux the two (`VideoMerger`). Worth saying:
@@ -260,17 +260,37 @@ struct VideoRendition: Identifiable, Hashable {
         parts.append(needsMerge ? "video + audio, merged" : "video with audio")
         return parts.joined(separator: " · ")
     }
+
+    /// Which of two same-height renditions the row stands for — the one the
+    /// download will actually take (`PlayableVideoCodec.preference`: H.264
+    /// and HEVC ahead of AV1), so the row never names a codec it won't use.
+    var codecRank: Int { codec == "AV1" ? 0 : 1 }
+}
+
+/// What became of a quality question.
+enum VideoQualityAnswer {
+    /// Download at this height or below; nil is the tallest on offer.
+    case height(Int?)
+    /// Closed without a choice — Cancel, a swipe down, or nobody there to
+    /// answer it. The download is cancelled: nothing is fetched unless a
+    /// stream was picked.
+    case declined
 }
 
 /// A download paused on "which of these?" — the same shape as
 /// `PendingPlaylist`, and presented the same way.
 struct PendingVideoQuality: Identifiable {
-    let id = UUID()
+    let id: UUID
     let title: String
     /// Tallest first, one row per distinct height.
     let renditions: [VideoRendition]
-    /// The chosen height cap; nil means "the best of them".
-    let decide: (Int?) -> Void
+    /// Said under the list when the source goes taller than anything on it,
+    /// but only in a codec this device can't decode — which is why a 4K
+    /// YouTube video can top out at 1080p here. Nil when nothing is missing.
+    let withheldNote: String?
+    /// Answers this question. Bound to it by id, so a late call from a sheet
+    /// that has already gone can't answer the one after it.
+    let decide: (VideoQualityAnswer) -> Void
 }
 
 /// Asks which resolution a video download should take, once the extractor
@@ -283,11 +303,17 @@ struct PendingVideoQuality: Identifiable {
 /// forced-client recovery). So the question is asked *after* resolution, with
 /// the real list.
 ///
+/// **Only a choice downloads anything.** Closing the question any other way —
+/// Cancel, a swipe down, the timeout — cancels the job, which then reads
+/// Cancelled in the queue and can be started again from there. (It used to
+/// mean "best available", so a download you'd backed out of went ahead.)
+///
 /// It asks **once per video**: the same download resolves more than once (the
 /// default extraction, then the forced-client recovery, then a mid-download
 /// URL refresh), and a second prompt for the same file would be a bug. The
 /// answer is memoized against the URL for ten minutes, which also means a
-/// "Download Again" straight after a failure doesn't re-ask.
+/// "Download Again" straight after a failure doesn't re-ask. A *declined*
+/// question isn't memoized: Download Again after a cancel asks afresh.
 @MainActor
 final class VideoQualityChooser: ObservableObject {
     static let shared = VideoQualityChooser()
@@ -297,26 +323,55 @@ final class VideoQualityChooser: ObservableObject {
     @Published var pending: PendingVideoQuality?
 
     /// The last height chosen, as the standing default for everything that
-    /// can't stop and ask: bulk downloads, album and playlist children, and a
-    /// prompt nobody answered. 0 = best available.
+    /// can't stop and ask: bulk downloads, album and playlist children. 0 =
+    /// best available.
     static let preferredHeightKey = "preferredVideoHeight"
 
     /// Long enough to cover one download's several resolutions, short enough
     /// that coming back to a video later asks again.
     private static let memoWindow: TimeInterval = 600
-    /// A prompt holds a pipeline slot, so it can't wait forever.
-    private static let promptTimeout: TimeInterval = 120
+    /// A question on screen holds a pipeline slot, so it can't wait forever —
+    /// but running out of time cancels the download rather than choosing for
+    /// you, so it's long enough to switch to another app and come back.
+    private static let promptTimeout: TimeInterval = 300
+    /// The pause between one sheet closing and the next going up. A sheet
+    /// presented while the last is still animating away can be dropped, and a
+    /// question nobody can see would just run out its clock.
+    private static let handoverDelay: UInt64 = 500_000_000
 
     private var memo: [String: (cap: Int?, at: Date)] = [:]
-    private var resume: ((Int?) -> Void)?
+
+    private struct Asking {
+        let question: PendingVideoQuality
+        let continuation: CheckedContinuation<VideoQualityAnswer, Never>
+    }
+    /// The question on screen.
+    private var current: Asking?
+    /// Questions waiting their turn, oldest first. Both pipeline slots can be
+    /// resolving hand-queued videos at once; the second used to skip its
+    /// question and take the standing preference, which downloaded a video
+    /// nobody had chosen a stream for. It waits for the first now.
+    private var waiting: [Asking] = []
+    /// True between one sheet closing and the next going up.
+    private var handingOver = false
 
     /// The height cap this download should run with. Anything but `.ask`
     /// answers from the preference it already carries, without a hop.
+    ///
+    /// `withheld` is what the source offers that this device can't decode;
+    /// it's never offered, only mentioned when it goes taller than the list.
+    ///
+    /// - Throws: `CancellationError` when the question is closed without a
+    ///   choice, or the job is cancelled while it waits. Every layer between
+    ///   here and the queue treats that as the user cancelling (see
+    ///   `isCancellation`): no fallback, no retry, and the job ends Cancelled.
     func cap(for quality: VideoQuality,
              url: URL,
              title: String,
-             renditions: [VideoRendition]) async -> Int? {
+             renditions: [VideoRendition],
+             withheld: [VideoRendition] = []) async throws -> Int? {
         guard quality == .ask else { return quality.maxHeight }
+        try Task.checkCancellation()
 
         let key = url.absoluteString
         if let hit = memo[key], Date().timeIntervalSince(hit.at) < Self.memoWindow {
@@ -328,8 +383,13 @@ final class VideoQualityChooser: ObservableObject {
         var seen = Set<Int>()
         let options = renditions
             .filter { $0.height > 0 }
-            .sorted { $0.height > $1.height }
+            .sorted { $0.height != $1.height ? $0.height > $1.height : $0.codecRank > $1.codecRank }
             .filter { seen.insert($0.height).inserted }
+
+        let note = Self.withheldNote(tallestListed: options.first?.height ?? 0, withheld: withheld)
+        if let note {
+            appLog(note, category: "Queue")
+        }
 
         guard options.count > 1 else {
             // Nothing to choose between: don't stop a download to say so — and
@@ -346,39 +406,18 @@ final class VideoQualityChooser: ObservableObject {
             return nil
         }
 
-        // One question at a time. A second prompt used to overwrite the first's
-        // resume handler, and the download waiting on *that* continuation was
-        // never answered again: it held its pipeline slot for the rest of the
-        // session (two of them wedged the queue outright), and the runtime
-        // reported the abandoned continuation as a misuse. Both slots can be
-        // resolving hand-queued videos at once, so this is reachable — the
-        // second one takes the standing preference rather than the question.
-        guard resume == nil else {
-            appLog("Another download is already asking which quality to take — this one uses \(Self.preferredHeight.map { "\($0)p" } ?? "the best available").",
-                   level: .warning, category: "Queue")
-            return Self.preferredHeight
-        }
-
         appLog("Asking which quality to download: \(options.map(\.label).joined(separator: ", ")).",
                category: "Queue")
-        let chosen = await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
-            self.resume = { continuation.resume(returning: $0) }
-            let question = PendingVideoQuality(title: title, renditions: options) { [weak self] cap in
-                self?.finish(cap)
-            }
-            self.pending = question
-            // The sheet can only be answered by someone looking at it. If the
-            // phone is in a pocket, fall back to the standing preference
-            // rather than holding a pipeline slot until the app is reopened.
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(Self.promptTimeout * 1_000_000_000))
-                self?.timeOut(question.id)
-            }
+        switch await ask(title: title, options: options, note: note) {
+        case .declined:
+            appLog("No quality chosen — cancelling the download.", level: .warning, category: "Queue")
+            throw CancellationError()
+        case .height(let chosen):
+            remember(chosen, for: key)
+            appLog("Downloading at \(chosen.map { "\($0)p or below" } ?? "the best quality available").",
+                   category: "Queue")
+            return chosen
         }
-        remember(chosen, for: key)
-        appLog("Downloading at \(chosen.map { "\($0)p or below" } ?? "the best quality available").",
-               category: "Queue")
-        return chosen
     }
 
     /// The standing default: the last height chosen, or nil for best.
@@ -387,26 +426,86 @@ final class VideoQualityChooser: ObservableObject {
         return stored > 0 ? stored : nil
     }
 
+    /// Queues the question and waits for its answer. Cancelling the job
+    /// while it waits — the queue's own Cancel — withdraws the question,
+    /// whether it's on screen or still in line.
+    private func ask(title: String, options: [VideoRendition], note: String?) async -> VideoQualityAnswer {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<VideoQualityAnswer, Never>) in
+                let question = PendingVideoQuality(id: id, title: title, renditions: options,
+                                                   withheldNote: note) { [weak self] answer in
+                    self?.answer(answer, to: id)
+                }
+                if current != nil || handingOver {
+                    appLog("Another download is already asking which quality to take — this one's question comes next.",
+                           category: "Queue")
+                }
+                waiting.append(Asking(question: question, continuation: continuation))
+                presentNext()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.answer(.declined, to: id)
+            }
+        }
+    }
+
+    /// Puts the oldest waiting question on screen, if the screen is free.
+    private func presentNext() {
+        guard current == nil, !handingOver, !waiting.isEmpty else { return }
+        let next = waiting.removeFirst()
+        current = next
+        pending = next.question
+        // The clock starts when the question can be seen, not when it joined
+        // the line.
+        let id = next.question.id
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.promptTimeout * 1_000_000_000))
+            self?.timeOut(id)
+        }
+    }
+
+    /// Resolves question `id`, on screen or waiting. A second answer to the
+    /// same question finds nothing and does nothing.
+    private func answer(_ answer: VideoQualityAnswer, to id: UUID) {
+        if let asking = current, asking.question.id == id {
+            current = nil
+            pending = nil
+            asking.continuation.resume(returning: answer)
+            handingOver = true
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: Self.handoverDelay)
+                self?.handingOver = false
+                self?.presentNext()
+            }
+        } else if let index = waiting.firstIndex(where: { $0.question.id == id }) {
+            waiting.remove(at: index).continuation.resume(returning: answer)
+        }
+    }
+
     private func remember(_ cap: Int?, for key: String) {
         memo[key] = (cap, Date())
         if memo.count > 32 { memo.removeAll() }
         UserDefaults.standard.set(cap ?? 0, forKey: Self.preferredHeightKey)
     }
 
-    private func finish(_ cap: Int?) {
-        guard let resume else { return }
-        self.resume = nil
-        pending = nil
-        resume(cap)
-    }
-
     /// Only times out the question it was scheduled for — a later prompt is a
     /// different question with its own clock.
     private func timeOut(_ id: UUID) {
-        guard pending?.id == id else { return }
-        appLog("Nobody answered the quality prompt — using \(Self.preferredHeight.map { "\($0)p" } ?? "the best available").",
+        guard current?.question.id == id else { return }
+        appLog("Nobody chose a quality within \(Int(Self.promptTimeout / 60)) minutes — cancelling that download. Start it again from the Download tab to choose.",
                level: .warning, category: "Queue")
-        finish(Self.preferredHeight)
+        answer(.declined, to: id)
+    }
+
+    /// The line under the list when the source goes taller than everything
+    /// on it, in codecs this device can't decode.
+    private static func withheldNote(tallestListed: Int, withheld: [VideoRendition]) -> String? {
+        let taller = withheld.filter { $0.height > tallestListed }
+        guard let top = taller.map(\.height).max() else { return nil }
+        let codecs = Set(taller.map(\.codec)).sorted().joined(separator: " and ")
+        return "This video also comes in up to \(top)p, but only as \(codecs), which this device can't play."
     }
 }
 

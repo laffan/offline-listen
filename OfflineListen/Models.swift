@@ -258,22 +258,36 @@ enum VideoQuality: String, Codable, CaseIterable, Identifiable {
     /// below the cap, or — when everything on offer is above it — the lowest
     /// offered, so a strict cap degrades to "smallest available" rather than
     /// failing.
-    func pick<T>(from candidates: [T], height: (T) -> Int) -> T? {
-        Self.pick(from: candidates, maxHeight: maxHeight, height: height)
+    func pick<T>(from candidates: [T], height: (T) -> Int,
+                 preference: (T) -> Int = { _ in 0 }) -> T? {
+        Self.pick(from: candidates, maxHeight: maxHeight, height: height, preference: preference)
     }
 
     /// The same rule against a cap worked out at runtime — what a rendition
     /// chosen from the source's own list gives, which needn't be one of the
     /// tiers above (a source that offers 240p and nothing else, say).
-    static func pick<T>(from candidates: [T], maxHeight: Int?, height: (T) -> Int) -> T? {
+    ///
+    /// `preference` settles a tie between two renditions of the same height —
+    /// higher wins. Video passes `PlayableVideoCodec.preference`, so a 1080p
+    /// offered as both H.264 and AV1 comes down as H.264, and AV1 is taken
+    /// only where it's the one reaching a height nothing else does.
+    static func pick<T>(from candidates: [T], maxHeight: Int?, height: (T) -> Int,
+                        preference: (T) -> Int = { _ in 0 }) -> T? {
+        func shorter(_ a: T, _ b: T) -> Bool {
+            height(a) != height(b) ? height(a) < height(b) : preference(a) < preference(b)
+        }
         guard let cap = maxHeight else {
-            return candidates.max(by: { height($0) < height($1) })
+            return candidates.max(by: shorter)
         }
         let within = candidates.filter { height($0) <= cap }
         if !within.isEmpty {
-            return within.max(by: { height($0) < height($1) })
+            return within.max(by: shorter)
         }
-        return candidates.min(by: { height($0) < height($1) })
+        // The lowest height on offer — and at that height, still the
+        // preferred codec.
+        return candidates.min(by: {
+            height($0) != height($1) ? height($0) < height($1) : preference($0) > preference($1)
+        })
     }
 }
 

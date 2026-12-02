@@ -66,7 +66,8 @@ final class YouTubeKitExtractor: MediaExtractor {
     private static func pickBestVideo(_ videoFormats: [VideoDownloadFormat],
                                       maxHeight: Int?) -> VideoDownloadFormat? {
         VideoQuality.pick(from: playableVideos(videoFormats), maxHeight: maxHeight,
-                          height: { $0.height ?? 0 })
+                          height: { $0.height ?? 0 },
+                          preference: { PlayableVideoCodec.preference(mimeType: $0.mimeType) })
     }
 
     private static func pickBestAudio(_ audioFormats: [AudioOnlyFormat]) -> AudioOnlyFormat? {
@@ -208,20 +209,28 @@ final class YouTubeKitExtractor: MediaExtractor {
             // rendition is downloaded with the best audio and merged, which is
             // what makes the taller ones offerable at all). AV1/VP9 streams
             // (which YouTube often offers) play as a blank QuickTime
-            // placeholder on iOS, so restrict to H.264/HEVC.
-            videoCap = await VideoQualityChooser.shared.cap(
+            // placeholder on iOS, so restrict to H.264/HEVC — plus AV1 where
+            // the hardware decodes it (`PlayableVideoCodec`).
+            //
+            // A muxed stream lists two codecs ("avc1…, mp4a…"); a video-only
+            // one lists a single codec, and gets the best audio merged in. The
+            // comma is the only signal here, and it only decides a caption,
+            // never the download.
+            func rendition(_ format: VideoDownloadFormat) -> VideoRendition {
+                VideoRendition(id: format.url?.absoluteString ?? UUID().uuidString,
+                               height: format.height ?? 0,
+                               codec: PlayableVideoCodec.name(forMimeType: format.mimeType),
+                               needsMerge: !(format.mimeType ?? "").contains(","),
+                               bytes: format.contentLength)
+            }
+            // Throws `CancellationError` when the question is closed without
+            // a choice — which the composite passes up without falling back.
+            videoCap = try await VideoQualityChooser.shared.cap(
                 for: quality, url: url, title: title,
-                renditions: Self.playableVideos(videoFormats).map {
-                    // A muxed stream lists two codecs ("avc1…, mp4a…"); a
-                    // video-only one lists a single codec, and gets the best
-                    // audio merged in. The comma is the only signal here, and
-                    // it only decides a caption, never the download.
-                    VideoRendition(id: $0.url?.absoluteString ?? UUID().uuidString,
-                                   height: $0.height ?? 0,
-                                   codec: PlayableVideoCodec.name(forMimeType: $0.mimeType),
-                                   needsMerge: !($0.mimeType ?? "").contains(","),
-                                   bytes: $0.contentLength)
-                })
+                renditions: Self.playableVideos(videoFormats).map(rendition),
+                withheld: videoFormats
+                    .filter { !PlayableVideoCodec.isPlayable(mimeType: $0.mimeType) }
+                    .map(rendition))
             guard let video = Self.pickBestVideo(videoFormats, maxHeight: videoCap), let videoURL = video.url else {
                 let mp4Video = videoFormats.filter { $0.url != nil && ($0.mimeType ?? "").contains("mp4") }
                 let offered = Set(mp4Video.compactMap { $0.mimeType }).sorted().joined(separator: " | ")

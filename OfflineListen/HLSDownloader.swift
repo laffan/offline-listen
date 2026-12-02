@@ -80,7 +80,9 @@ enum HLSDownloader {
         let candidates = playable.isEmpty ? master.variants : playable
         let variant: Variant?
         if mode == .video {
-            variant = quality.pick(from: candidates, height: { $0.height })
+            variant = quality.pick(from: candidates, height: { $0.height },
+                                   // CODECS lists audio too, in any order.
+                                   preference: { $0.codecs.lowercased().contains("av01") ? 0 : 1 })
         } else {
             variant = candidates.min(by: { $0.bandwidth < $1.bandwidth })
         }
@@ -275,7 +277,8 @@ enum HLSDownloader {
         /// segments carry none.
         let audioGroup: String?
 
-        /// Only H.264/HEVC decode on the overwhelming majority of iPhones —
+        /// Only H.264/HEVC decode on the overwhelming majority of iPhones (AV1
+        /// on A17 Pro / M3 and later, per `PlayableVideoCodec`) —
         /// the same rule the yt-dlp path applies to DASH renditions. A variant
         /// lists every codec it carries in one `CODECS` attribute, in no
         /// guaranteed order, so each entry is tested and the audio ones

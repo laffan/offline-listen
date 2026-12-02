@@ -55,6 +55,35 @@ enum VideoMerger {
         guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first else {
             throw ExtractorError.downloadFailed("No video track found to merge.")
         }
+        // An AV1 stream that won't mux means AVFoundation doesn't take the
+        // codec down this path on this device, and every other client's AV1
+        // would fail the same way — so the codec is withdrawn for the session
+        // and the recovery sweep's next client selects H.264/HEVC.
+        let videoIsAV1 = await PlayableVideoCodec.isAV1(videoTrack)
+        do {
+            return try await mux(videoTrack: videoTrack, videoAsset: videoAsset,
+                                 audioAsset: audioAsset, composition: composition,
+                                 video: video, audio: audio, category: category)
+        } catch {
+            if videoIsAV1, !isCancellation(error) {
+                PlayableVideoCodec.withdrawAV1("an AV1 stream couldn't be combined with its audio (\(error.localizedDescription))",
+                                               category: category)
+                // Phrased as a download-stage failure whatever AVFoundation
+                // threw, so the recovery sweep moves on to a client it can
+                // now take H.264/HEVC from.
+                throw (error as? ExtractorError) ?? ExtractorError.downloadFailed(error.localizedDescription)
+            }
+            throw error
+        }
+    }
+
+    private static func mux(videoTrack: AVAssetTrack,
+                            videoAsset: AVURLAsset,
+                            audioAsset: AVURLAsset,
+                            composition: AVMutableComposition,
+                            video: URL,
+                            audio: URL,
+                            category: String) async throws -> URL {
         let videoDuration = try await videoAsset.load(.duration)
 
         if let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {

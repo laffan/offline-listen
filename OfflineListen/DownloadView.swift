@@ -604,9 +604,9 @@ struct PlaylistPickerView: View {
 /// declared one, and whether it comes with sound or will be muxed with the
 /// best audio track (which is how the taller resolutions are possible at all).
 ///
-/// Dismissing takes the best available, which is what the app did before it
-/// asked — a picker you can ignore is better than a download that stalls
-/// waiting for you.
+/// Only a row (or Best Available) downloads anything. Cancel, a swipe down, or
+/// the sheet going away for any other reason cancels the download — it used to
+/// take the best available, so a download you'd backed out of went ahead.
 struct VideoQualityPickerView: View {
     let pending: PendingVideoQuality
 
@@ -620,7 +620,7 @@ struct VideoQualityPickerView: View {
                 Section {
                     ForEach(pending.renditions) { rendition in
                         Button {
-                            finish(rendition.height)
+                            finish(.height(rendition.height))
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -641,29 +641,37 @@ struct VideoQualityPickerView: View {
                 } header: {
                     Text("\(pending.renditions.count) qualities available")
                 } footer: {
-                    Text("Only resolutions this device can decode are listed. A stream with no sound of its own is downloaded together with the best audio and the two are combined into one file.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let note = pending.withheldNote {
+                            Text(note)
+                        }
+                        Text("Only resolutions this device can decode are listed. A stream with no sound of its own is downloaded together with the best audio and the two are combined into one file.")
+                    }
                 }
 
                 Section {
-                    Button("Best Available") { finish(nil) }
+                    Button("Best Available") { finish(.height(nil)) }
                         .fontWeight(.semibold)
+                } footer: {
+                    Text("Closing this without choosing cancels the download.")
                 }
             }
             .navigationTitle(pending.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { finish(nil) }
+                    Button("Cancel") { finish(.declined) }
                 }
             }
-            .onDisappear { finish(nil) }
+            // A swipe down, or the sheet being taken away: no choice was made.
+            .onDisappear { finish(.declined) }
         }
     }
 
-    private func finish(_ height: Int?) {
+    private func finish(_ answer: VideoQualityAnswer) {
         guard !decided else { return }
         decided = true
-        pending.decide(height)
+        pending.decide(answer)
         dismiss()
     }
 }

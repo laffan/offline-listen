@@ -194,14 +194,30 @@ link ─► CompositeExtractor (Vimeo → YouTubeKit → yt-dlp) ─► AudioStr
   `streamRejectedAtStart` (moves to the next client); short bodies are
   retried, never saved truncated.
 - **Formats**: audio is `.m4a` (or a raw mp3/aac/wav/aiff), else extracted
-  from the smallest muxed mp4. Video is H.264/HEVC only (`PlayableVideoCodec`;
-  AV1/VP9 don't decode), muxed with `VideoMerger`. HLS-only sources are joined
-  as fMP4 by `HLSDownloader` (no MPEG-TS, no segmented DASH, no live).
+  from the smallest muxed mp4. Video is H.264/HEVC, plus AV1 where
+  `VTIsHardwareDecodeSupported` says the hardware decodes it (A17 Pro / M3+;
+  there is no software AV1 video decoder, and VP9 is never decodable by an iOS
+  app) — `PlayableVideoCodec`. YouTube's H.264 stops at 1080p and everything
+  taller is VP9/AV1, so AV1 is the only route to 1440p/4K. At equal height
+  H.264/HEVC wins (`VideoQuality.pick`'s `preference`). An AV1 file that fails
+  to mux (`VideoMerger`) or reads back undecodable (`MediaVerifier`)
+  withdraws AV1 for the session, and the recovery sweep's next client lands
+  H.264/HEVC instead. When a capped job's default extraction settled on
+  nothing within the cap (typically a lone 4K AV1), the full ladder is read
+  rather than "degrading" upward. Muxed with `VideoMerger`. HLS-only sources
+  are joined as fMP4 by `HLSDownloader` (no MPEG-TS, no segmented DASH, no
+  live). The Mac (`MacYtDlp.formatSelector`) still asks yt-dlp for H.264 only.
 - **Resolution picker**: asked once per hand-queued video *after* extraction,
   from the renditions actually offered (`VideoQualityChooser`, memoized per
-  URL for 10 min, one prompt at a time, 2-minute timeout). Batches use the last
-  choice. The sheet is presented from `RootView` (and from inside the Player
-  cover while it is up).
+  URL for 10 min). **Only a choice downloads**: Cancel, a swipe down,
+  `onDisappear`, the 5-minute timeout, or the job's own Cancel answer
+  `.declined`, and `cap(...)` throws `CancellationError` — every layer passes
+  that up via `isCancellation` (yt-dlp's outer catch rethrows it unwrapped) and
+  the job ends Cancelled. A declined question isn't memoized. Questions queue
+  one at a time (FIFO, half-second hand-over between sheets); none is skipped
+  in favour of the standing preference. The footer names taller renditions
+  withheld for codec (`withheld:`). Batches use the last choice. The sheet is
+  presented from `RootView` (and from inside the Player cover while it is up).
 - **`MediaDuration`** reads a file's length twice (container and decoded
   frames) to catch AVFoundation's HE-AAC/SBR ~2× over-read; the recorded
   duration wins over a container that claims far more.
@@ -346,5 +362,9 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
 - Live Activity updates while locked and its buttons on a locked phone.
 - `TabBarLongPress` depends on UIKit's tab-bar view tree; on an unrecognised
   layout it falls back to equal-width items (exact for the centre item).
+- The AV1 path (4K on A17 Pro / M3+): AVPlayer playback is Apple-stated,
+  but passthrough muxing of `av01` into `.mp4` and `isDecodable` on those
+  files have not been checked on a device. The session withdrawal is the
+  safety net.
 - YouTube gating changes frequently: client order, PO tokens and the JS
   solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.

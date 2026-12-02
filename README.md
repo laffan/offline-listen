@@ -18,9 +18,13 @@ Scan and History modes, plus Find for genres, artists or Spotify.
 
 **Download** — paste a link (YouTube, Vimeo, SoundCloud and anything else
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
-Choose audio or video; video asks which resolution. Playlists and albums land
-in a folder of their own, and the queue keeps going in the background and
-across relaunches.
+Choose audio or video; video asks which resolution, and only a choice
+downloads — Cancel or swipe the question away and the download is cancelled.
+YouTube serves anything above 1080p only as VP9 or AV1, so 4K is offered on
+devices that decode AV1 (A17 Pro / M3 and later — iPhone 15 Pro onward) and the
+picker says when a taller version exists that this device can't play.
+Playlists and albums land in a folder of their own, and the queue keeps going
+in the background and across relaunches.
 
 **Library** — your downloads, as Folders (a list, or a grid of album covers),
 Random (fifty songs, dealt fresh each visit) and All, with search. A separate
