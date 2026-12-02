@@ -642,10 +642,13 @@ struct VideoQualityPickerView: View {
                     Text("\(pending.renditions.count) qualities available")
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
+                        if let note = pending.conversionNote {
+                            Text(note)
+                        }
                         if let note = pending.withheldNote {
                             Text(note)
                         }
-                        Text("Only resolutions this device can decode are listed. A stream with no sound of its own is downloaded together with the best audio and the two are combined into one file.")
+                        Text("Only resolutions this device can play, or convert to play, are listed. A stream with no sound of its own is downloaded together with the best audio and the two are combined into one file.")
                     }
                 }
 

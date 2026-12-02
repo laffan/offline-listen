@@ -19,6 +19,7 @@
 		1B00000000000000000000BB /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A00000000000000000000AB /* PlayerView.swift */; };
 		1B00000000000000000000BC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1A00000000000000000000AC /* Assets.xcassets */; };
 		1B00000000000000000000BE /* YoutubeDL in Frameworks */ = {isa = PBXBuildFile; platformFilters = (ios, ); productRef = 2300000000000000000000A2 /* YoutubeDL */; };
+		1B00000000000000000002F0 /* FFmpeg-iOS-Support in Frameworks */ = {isa = PBXBuildFile; platformFilters = (ios, ); productRef = 2300000000000000000000A4 /* FFmpeg-iOS-Support */; };
 		1B00000000000000000000BF /* Logger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A00000000000000000000AF /* Logger.swift */; };
 		1B00000000000000000000C0 /* LogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A00000000000000000000B0 /* LogView.swift */; };
 		1B00000000000000000000C2 /* AudioStreamDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A00000000000000000000B1 /* AudioStreamDownloader.swift */; };
@@ -256,6 +257,7 @@
 			files = (
 				1B00000000000000000000BE /* YoutubeDL in Frameworks */,
 				1B00000000000000000000C5 /* YouTubeKit in Frameworks */,
+				1B00000000000000000002F0 /* FFmpeg-iOS-Support in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -449,6 +451,7 @@
 			packageProductDependencies = (
 				2300000000000000000000A2 /* YoutubeDL */,
 				2300000000000000000000A3 /* YouTubeKit */,
+				2300000000000000000000A4 /* FFmpeg-iOS-Support */,
 			);
 			productName = OfflineListen;
 			productReference = 1A00000000000000000000AE /* OfflineListen.app */;
@@ -541,6 +544,7 @@
 			packageReferences = (
 				2200000000000000000000A2 /* XCRemoteSwiftPackageReference "YoutubeDL-iOS" */,
 				2200000000000000000000A3 /* XCRemoteSwiftPackageReference "YouTubeKit" */,
+				2200000000000000000000A4 /* XCRemoteSwiftPackageReference "FFmpeg-iOS-Support" */,
 			);
 			productRefGroup = 1C00000000000000000000C3 /* Products */;
 			projectDirPath = "";
@@ -1126,6 +1130,14 @@
 				minimumVersion = 2.8.0;
 			};
 		};
+		2200000000000000000000A4 /* XCRemoteSwiftPackageReference "FFmpeg-iOS-Support" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/kewlbear/FFmpeg-iOS-Support";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.0.2;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1138,6 +1150,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 2200000000000000000000A3 /* XCRemoteSwiftPackageReference "YouTubeKit" */;
 			productName = YouTubeKit;
+		};
+		2300000000000000000000A4 /* FFmpeg-iOS-Support */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2200000000000000000000A4 /* XCRemoteSwiftPackageReference "FFmpeg-iOS-Support" */;
+			productName = "FFmpeg-iOS-Support";
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

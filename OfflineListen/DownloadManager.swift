@@ -241,7 +241,7 @@ struct VideoRendition: Identifiable, Hashable {
     /// the same height distinct.
     let id: String
     let height: Int
-    /// "H.264" / "HEVC" / "AV1" — spelled for a person, not a codec string.
+    /// "H.264" / "HEVC" / "VP9" — spelled for a person, not a codec string.
     let codec: String
     /// True when this stream carries no sound and the app will download the
     /// best audio alongside it and mux the two (`VideoMerger`). Worth saying:
@@ -249,22 +249,30 @@ struct VideoRendition: Identifiable, Hashable {
     let needsMerge: Bool
     /// Stream size in bytes when the source declared one.
     let bytes: Int?
+    /// True when the stream doesn't play here as served and is converted to
+    /// HEVC after it downloads (`VideoConverter`) — YouTube's 1440p and 4K,
+    /// which come only as VP9 or AV1.
+    var converts: Bool = false
 
     var label: String { "\(height)p" }
 
     var detail: String {
-        var parts = [codec]
+        var parts = [converts ? "\(codec) → HEVC" : codec]
         if let bytes, bytes > 0 {
             parts.append("~\(bytes / 1024 / 1024) MB")
         }
-        parts.append(needsMerge ? "video + audio, merged" : "video with audio")
+        if converts {
+            parts.append("converted on this device")
+        } else {
+            parts.append(needsMerge ? "video + audio, merged" : "video with audio")
+        }
         return parts.joined(separator: " · ")
     }
 
-    /// Which of two same-height renditions the row stands for — the one the
-    /// download will actually take (`PlayableVideoCodec.preference`: H.264
-    /// and HEVC ahead of AV1), so the row never names a codec it won't use.
-    var codecRank: Int { codec == "AV1" ? 0 : 1 }
+    /// Which of two same-height renditions the row stands for: one that plays
+    /// as served ahead of one that needs converting — the order the download
+    /// itself takes them in — so the row never describes a route it won't use.
+    var codecRank: Int { converts ? 0 : 1 }
 }
 
 /// What became of a quality question.
@@ -285,9 +293,12 @@ struct PendingVideoQuality: Identifiable {
     /// Tallest first, one row per distinct height.
     let renditions: [VideoRendition]
     /// Said under the list when the source goes taller than anything on it,
-    /// but only in a codec this device can't decode — which is why a 4K
-    /// YouTube video can top out at 1080p here. Nil when nothing is missing.
+    /// but only in a codec this device can't decode or convert. Nil when
+    /// nothing is missing.
     let withheldNote: String?
+    /// Said under the list when some of its rows are conversions: what that
+    /// costs. Nil when every row plays as served.
+    let conversionNote: String?
     /// Answers this question. Bound to it by id, so a late call from a sheet
     /// that has already gone can't answer the one after it.
     let decide: (VideoQualityAnswer) -> Void
@@ -386,7 +397,9 @@ final class VideoQualityChooser: ObservableObject {
             .sorted { $0.height != $1.height ? $0.height > $1.height : $0.codecRank > $1.codecRank }
             .filter { seen.insert($0.height).inserted }
 
-        let note = Self.withheldNote(tallestListed: options.first?.height ?? 0, withheld: withheld)
+        let conversionBlocked = quality.allowsConversion ? await VideoConverter.unavailableReason() : nil
+        let note = Self.withheldNote(tallestListed: options.first?.height ?? 0, withheld: withheld,
+                                     conversionBlocked: conversionBlocked)
         if let note {
             appLog(note, category: "Queue")
         }
@@ -408,7 +421,8 @@ final class VideoQualityChooser: ObservableObject {
 
         appLog("Asking which quality to download: \(options.map(\.label).joined(separator: ", ")).",
                category: "Queue")
-        switch await ask(title: title, options: options, note: note) {
+        let conversionNote = options.contains(where: \.converts) ? VideoConverter.pickerNote : nil
+        switch await ask(title: title, options: options, note: note, conversionNote: conversionNote) {
         case .declined:
             appLog("No quality chosen — cancelling the download.", level: .warning, category: "Queue")
             throw CancellationError()
@@ -429,12 +443,14 @@ final class VideoQualityChooser: ObservableObject {
     /// Queues the question and waits for its answer. Cancelling the job
     /// while it waits — the queue's own Cancel — withdraws the question,
     /// whether it's on screen or still in line.
-    private func ask(title: String, options: [VideoRendition], note: String?) async -> VideoQualityAnswer {
+    private func ask(title: String, options: [VideoRendition], note: String?,
+                     conversionNote: String?) async -> VideoQualityAnswer {
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<VideoQualityAnswer, Never>) in
                 let question = PendingVideoQuality(id: id, title: title, renditions: options,
-                                                   withheldNote: note) { [weak self] answer in
+                                                   withheldNote: note,
+                                                   conversionNote: conversionNote) { [weak self] answer in
                     self?.answer(answer, to: id)
                 }
                 if current != nil || handingOver {
@@ -500,12 +516,18 @@ final class VideoQualityChooser: ObservableObject {
     }
 
     /// The line under the list when the source goes taller than everything
-    /// on it, in codecs this device can't decode.
-    private static func withheldNote(tallestListed: Int, withheld: [VideoRendition]) -> String? {
+    /// on it, in codecs this device can't decode. `conversionBlocked` is why
+    /// VP9 isn't being offered as a conversion, when that's the reason.
+    private static func withheldNote(tallestListed: Int, withheld: [VideoRendition],
+                                     conversionBlocked: String?) -> String? {
         let taller = withheld.filter { $0.height > tallestListed }
         guard let top = taller.map(\.height).max() else { return nil }
         let codecs = Set(taller.map(\.codec)).sorted().joined(separator: " and ")
-        return "This video also comes in up to \(top)p, but only as \(codecs), which this device can't play."
+        var note = "This video also comes in up to \(top)p, but only as \(codecs), which this device can't play"
+        if let conversionBlocked, taller.contains(where: { $0.codec == "VP9" }) {
+            note += " — and \(conversionBlocked)"
+        }
+        return note + "."
     }
 }
 
@@ -1458,23 +1480,30 @@ final class DownloadManager: ObservableObject {
         do {
             appLog("Processing: \(job.url)", category: "Queue")
             job.state = .extracting
-            let extracted = try await extractor.extractMedia(
-                from: url,
-                mode: job.mode,
-                quality: job.quality,
-                onDownloadStart: {
-                    Task { @MainActor in
-                        job.state = .downloading
-                        self.refreshAlbumProgress()
+            // A conversion after the download (VP9 → HEVC, for 1440p/4K)
+            // relabels the row while it runs; its progress reuses the bar.
+            let showNote: @Sendable (String?) -> Void = { note in
+                Task { @MainActor in job.progressNote = note }
+            }
+            let extracted = try await VideoConverter.$statusNote.withValue(showNote) {
+                try await extractor.extractMedia(
+                    from: url,
+                    mode: job.mode,
+                    quality: job.quality,
+                    onDownloadStart: {
+                        Task { @MainActor in
+                            job.state = .downloading
+                            self.refreshAlbumProgress()
+                        }
+                    },
+                    onProgress: { fraction in
+                        Task { @MainActor in
+                            job.progress = fraction
+                            self.refreshAlbumProgress()
+                        }
                     }
-                },
-                onProgress: { fraction in
-                    Task { @MainActor in
-                        job.progress = fraction
-                        self.refreshAlbumProgress()
-                    }
-                }
-            )
+                )
+            }
 
             job.state = .converting
             // The catalogue's own title, where the job carried one, stays up:

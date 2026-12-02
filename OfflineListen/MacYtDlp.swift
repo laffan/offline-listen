@@ -353,6 +353,19 @@ final class MacYtDlpExtractor: MediaExtractor {
         let info = try await Self.info(for: url)
         appLog("Info: \"\(info.title)\" · \(Int(info.duration))s", level: .success, category: category)
 
+        let isVideo = mode == .video
+        // A video job that asked to choose is put to the picker with what the
+        // source actually offers — which, with an ffmpeg that has the
+        // VideoToolbox HEVC encoder, includes YouTube's 1440p/4K as VP9 to
+        // convert. Throws `CancellationError` when the question is closed
+        // without a choice.
+        var selector = await Self.formatSelector(mode: mode, maxHeight: quality.maxHeight)
+        var conversion: Conversion?
+        if isVideo, quality == .ask {
+            (selector, conversion) = try await Self.videoChoice(info: info, url: url, quality: quality,
+                                                                 category: category)
+        }
+
         // Downloads land in a fresh directory so the finished file can be found
         // by looking rather than by predicting what yt-dlp will name it — the
         // extension depends on which format won, which isn't known up front.
@@ -360,15 +373,18 @@ final class MacYtDlpExtractor: MediaExtractor {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
 
-        let isVideo = mode == .video
         var arguments = await MacYtDlp.baseArguments
         arguments += ["--newline", "--progress"]
-        arguments += ["-f", await Self.formatSelector(mode: mode, quality: quality)]
-        arguments += ["-o", workingDirectory.appendingPathComponent("media.%(ext)s").path]
+        arguments += ["-f", selector]
+        // A conversion downloads its two formats as two files, named by format
+        // id, rather than having yt-dlp join them first: the converter reads
+        // both, so the join would be one more full copy of a 4K stream.
+        arguments += ["-o", workingDirectory.appendingPathComponent(
+            conversion == nil ? "media.%(ext)s" : "media.%(format_id)s.%(ext)s").path]
         arguments.append(url.absoluteString)
 
         onDownloadStart()
-        appLog("Downloading \(isVideo ? "video" : "audio")…", category: category)
+        appLog("Downloading \(isVideo ? "video" : "audio")\(conversion == nil ? "" : " (VP9 + audio, to convert)")…", category: category)
 
         let output = try await MacYtDlp.run(arguments: arguments) { line in
             guard let fraction = Self.progressFraction(in: line) else { return }
@@ -378,6 +394,11 @@ final class MacYtDlpExtractor: MediaExtractor {
         guard output.status == 0 else {
             try? FileManager.default.removeItem(at: workingDirectory)
             throw ExtractorError.downloadFailed(Self.message(from: output))
+        }
+
+        if let conversion {
+            return try await convert(conversion, in: workingDirectory, info: info, output: output,
+                                     category: category, onProgress: onProgress)
         }
 
         let produced = (try? FileManager.default.contentsOfDirectory(
@@ -407,11 +428,11 @@ final class MacYtDlpExtractor: MediaExtractor {
     /// in MP4 for the same reason, and only asks yt-dlp to *join* separate video
     /// and audio streams when there's an ffmpeg to do the joining; without one it
     /// takes an already-muxed stream, which caps resolution but always plays.
-    static func formatSelector(mode: DownloadMode, quality: VideoQuality) async -> String {
+    static func formatSelector(mode: DownloadMode, maxHeight: Int?) async -> String {
         guard mode == .video else {
             return "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4]/best"
         }
-        let cap = quality.maxHeight.map { "[height<=\($0)]" } ?? ""
+        let cap = maxHeight.map { "[height<=\($0)]" } ?? ""
         let progressive = "best[ext=mp4][vcodec^=avc1]\(cap)/best[ext=mp4]\(cap)/best\(cap)"
         guard await MacYtDlp.hasFFmpeg else { return progressive }
         return "bestvideo[ext=mp4][vcodec^=avc1]\(cap)+bestaudio[ext=m4a]/\(progressive)"
@@ -438,12 +459,141 @@ final class MacYtDlpExtractor: MediaExtractor {
         return "yt-dlp exited with status \(output.status)."
     }
 
+    // MARK: Choosing a video quality
+
+    /// A VP9 rendition and the audio to go with it, downloaded as two files
+    /// and converted to one HEVC MP4.
+    struct Conversion {
+        let video: Format
+        let audio: Format
+    }
+
+    /// Puts the source's renditions to the picker and turns the answer into a
+    /// selector — the H.264 one, capped at the chosen height, or, when the
+    /// choice reaches above everything H.264, the exact VP9 and audio format
+    /// ids to convert.
+    static func videoChoice(info: Info, url: URL, quality: VideoQuality,
+                            category: String) async throws -> (String, Conversion?) {
+        let canJoin = await MacYtDlp.hasFFmpeg
+        // What plays as served: H.264 in MP4 — video-only ones only when
+        // there's an ffmpeg to join them with their audio.
+        let native = info.formats.filter {
+            $0.isDirect && $0.hasVideo && $0.ext == "mp4" && PlayableVideoCodec.isPlayable(codec: $0.vcodec)
+                && (canJoin || $0.hasAudio)
+        }
+        let tallestNative = native.compactMap(\.height).max() ?? 0
+        let convertible = await VideoConverter.offered(for: quality)
+            ? info.formats.filter {
+                $0.isDirect && $0.hasVideo && !$0.hasAudio && $0.ext == "webm"
+                    && VideoConverter.converts(codec: $0.vcodec)
+                    && ($0.height ?? 0) > tallestNative && ($0.height ?? 0) <= VideoConverter.maxHeight
+            }
+            : []
+        func rendition(_ format: Format, converts: Bool = false) -> VideoRendition {
+            VideoRendition(id: format.id, height: format.height ?? 0,
+                           codec: PlayableVideoCodec.name(for: format.vcodec),
+                           needsMerge: !format.hasAudio, bytes: format.filesize,
+                           converts: converts)
+        }
+        let cap = try await VideoQualityChooser.shared.cap(
+            for: quality, url: url, title: info.title,
+            renditions: native.map { rendition($0) } + convertible.map { rendition($0, converts: true) },
+            withheld: info.formats
+                .filter { format in
+                    format.hasVideo && !PlayableVideoCodec.isPlayable(codec: format.vcodec)
+                        && !convertible.contains { $0.id == format.id }
+                }
+                .map { rendition($0) })
+
+        let nativeHeight = native.filter { ($0.height ?? 0) <= (cap ?? .max) }.compactMap(\.height).max() ?? 0
+        let vp9 = convertible
+            .filter { ($0.height ?? 0) <= (cap ?? .max) && ($0.height ?? 0) > nativeHeight }
+            .max(by: { ($0.height ?? 0, $0.tbr ?? 0) < ($1.height ?? 0, $1.tbr ?? 0) })
+        let audioOnly = info.formats.filter { $0.isDirect && $0.hasAudio && !$0.hasVideo }
+        let audio = audioOnly.filter { $0.ext == "m4a" }.max(by: { ($0.abr ?? 0) < ($1.abr ?? 0) })
+            ?? audioOnly.filter { $0.ext == "webm" }.max(by: { ($0.abr ?? 0) < ($1.abr ?? 0) })
+        if let vp9, let audio {
+            appLog("Selected VP9 \(vp9.height ?? 0)p (format \(vp9.id)) + \(audio.ext) audio (format \(audio.id)) — converting to HEVC after the download.",
+                   category: category)
+            return ("\(vp9.id),\(audio.id)", Conversion(video: vp9, audio: audio))
+        }
+        return (await formatSelector(mode: .video, maxHeight: cap), nil)
+    }
+
+    /// Converts a downloaded VP9 + audio pair and returns the result.
+    private func convert(_ conversion: Conversion,
+                         in workingDirectory: URL,
+                         info: Info,
+                         output: MacYtDlp.Output,
+                         category: String,
+                         onProgress: @escaping (Double) -> Void) async throws -> ExtractedMedia {
+        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+        let produced = (try? FileManager.default.contentsOfDirectory(
+            at: workingDirectory, includingPropertiesForKeys: nil)) ?? []
+        func file(for format: Format) -> URL? {
+            produced.first { $0.lastPathComponent.hasPrefix("media.\(format.id).") && $0.pathExtension != "part" }
+        }
+        guard let video = file(for: conversion.video), let audio = file(for: conversion.audio) else {
+            throw ExtractorError.downloadFailed(Self.message(from: output))
+        }
+        let converted = try await VideoConverter.convertToHEVC(
+            video: video, audio: audio,
+            audioIsAAC: conversion.audio.ext == "m4a" || conversion.audio.acodec.hasPrefix("mp4a"),
+            height: conversion.video.height ?? 0, fps: conversion.video.fps,
+            sourceKbps: conversion.video.tbr,
+            duration: info.duration > 0 ? info.duration : nil,
+            category: category, onProgress: onProgress)
+        let duration = try await MediaVerifier.verify(converted, isVideo: true, category: category)
+        return ExtractedMedia(fileURL: converted,
+                              title: info.title,
+                              duration: info.duration > 0 ? info.duration : duration,
+                              isVideo: true,
+                              chapters: info.chapters)
+    }
+
     // MARK: Metadata
 
     struct Info {
         let title: String
         let duration: Double
         let chapters: [Chapter]
+        var formats: [Format] = []
+    }
+
+    /// One entry of yt-dlp's `formats`, reduced to what choosing needs.
+    struct Format {
+        let id: String
+        let ext: String
+        let vcodec: String
+        let acodec: String
+        let height: Int?
+        let fps: Double?
+        /// Total and audio bitrates, kbps.
+        let tbr: Double?
+        let abr: Double?
+        let filesize: Int?
+        /// "https" for a plain file; "m3u8_native", "http_dash_segments" and
+        /// the like for streams this path doesn't pick by id.
+        let transport: String
+
+        var hasVideo: Bool { vcodec != "none" && !vcodec.isEmpty }
+        var hasAudio: Bool { acodec != "none" && !acodec.isEmpty }
+        var isDirect: Bool { transport == "https" || transport == "http" }
+
+        init?(_ json: [String: Any]) {
+            guard let id = json["format_id"] as? String else { return nil }
+            func number(_ key: String) -> Double? { (json[key] as? NSNumber)?.doubleValue }
+            self.id = id
+            ext = (json["ext"] as? String ?? "").lowercased()
+            vcodec = json["vcodec"] as? String ?? "none"
+            acodec = json["acodec"] as? String ?? "none"
+            height = (json["height"] as? NSNumber)?.intValue
+            fps = number("fps")
+            tbr = number("tbr")
+            abr = number("abr")
+            filesize = (json["filesize"] as? NSNumber)?.intValue ?? (json["filesize_approx"] as? NSNumber)?.intValue
+            transport = json["protocol"] as? String ?? ""
+        }
     }
 
     /// One metadata-only pass (`-J`): no download, just the JSON.
@@ -457,7 +607,8 @@ final class MacYtDlpExtractor: MediaExtractor {
         }
         return Info(title: json["title"] as? String ?? url.lastPathComponent,
                     duration: json["duration"] as? Double ?? 0,
-                    chapters: chapters(from: json))
+                    chapters: chapters(from: json),
+                    formats: (json["formats"] as? [[String: Any]] ?? []).compactMap(Format.init))
     }
 
     static func chapters(from json: [String: Any]) -> [Chapter] {

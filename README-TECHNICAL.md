@@ -45,6 +45,10 @@ extractor; **YoutubeDL-iOS** (`kewlbear/YoutubeDL-iOS`, `main`) — embedded
 Python + yt-dlp for iOS (no macOS slice; every `canImport(YoutubeDL)` /
 `canImport(PythonKit)` branch compiles out on the Mac). PythonKit is a
 transitive dependency; the forced-client recovery needs it importable.
+**FFmpeg-iOS-Support** (`kewlbear/FFmpeg-iOS-Support`, from 0.0.2, iOS only)
+— the in-process `ffmpeg(_:)` used for VP9 → HEVC conversion; it is already in
+the graph through YoutubeDL-iOS and is listed explicitly so the app can import
+it.
 
 ## UI structure
 
@@ -194,19 +198,54 @@ link ─► CompositeExtractor (Vimeo → YouTubeKit → yt-dlp) ─► AudioStr
   `streamRejectedAtStart` (moves to the next client); short bodies are
   retried, never saved truncated.
 - **Formats**: audio is `.m4a` (or a raw mp3/aac/wav/aiff), else extracted
-  from the smallest muxed mp4. Video is H.264/HEVC, plus AV1 where
-  `VTIsHardwareDecodeSupported` says the hardware decodes it (A17 Pro / M3+;
-  there is no software AV1 video decoder, and VP9 is never decodable by an iOS
-  app) — `PlayableVideoCodec`. YouTube's H.264 stops at 1080p and everything
-  taller is VP9/AV1, so AV1 is the only route to 1440p/4K. At equal height
-  H.264/HEVC wins (`VideoQuality.pick`'s `preference`). An AV1 file that fails
-  to mux (`VideoMerger`) or reads back undecodable (`MediaVerifier`)
-  withdraws AV1 for the session, and the recovery sweep's next client lands
-  H.264/HEVC instead. When a capped job's default extraction settled on
-  nothing within the cap (typically a lone 4K AV1), the full ladder is read
-  rather than "degrading" upward. Muxed with `VideoMerger`. HLS-only sources
-  are joined as fMP4 by `HLSDownloader` (no MPEG-TS, no segmented DASH, no
-  live). The Mac (`MacYtDlp.formatSelector`) still asks yt-dlp for H.264 only.
+  from the smallest muxed mp4. Video plays as served only when it is
+  H.264/HEVC (`PlayableVideoCodec`), muxed with `VideoMerger`. HLS-only
+  sources are joined as fMP4 by `HLSDownloader` (no MPEG-TS, no segmented
+  DASH, no live). YouTube's H.264 stops at 1080p and everything taller is
+  VP9 or AV1. The target devices (iPhone 13 Pro / A15, iPad Pro M1) decode
+  neither — no AV1 hardware decoder, and iOS gives apps no VP9 decoder — so
+  1440p/4K come down as **conversions**:
+  - `VideoConverter` (in `VideoMerger.swift`) takes SDR VP9 (`vp9`,
+    `vp09.00.*`) up to 2160p; HDR VP9 (`vp09.02`, itags 330–337) and AV1
+    are never offered. FFmpeg decodes VP9 in software and encodes with
+    `hevc_videotoolbox` (`-tag:v hvc1`), copying AAC or re-encoding Opus to
+    AAC 192k, into a `.mp4` in `AppPaths.work`. Bitrate: 1.25× the
+    source's `tbr`, floored at 20/30 Mbps (≥1800p, ≤30/>30 fps), 10/15
+    (≥1300p) or 6/9, capped at 60 Mbps. Progress comes from `-progress
+    <file>` (`out_time_us`); the job row reads "Converting to HEVC" through
+    the task-local `VideoConverter.statusNote`. The result must have a
+    video and an audio track and not fall short of the source duration by
+    more than max(2 s, 2%).
+  - **iOS**: in-process FFmpeg 6 from `kewlbear/FFmpeg-iOS-Support`
+    (`ffmpeg(_:)`, now an explicit package dependency; the libraries come
+    from `FFmpeg-iOS-Lame` via YoutubeDL-iOS). That entry point keeps global
+    state behind a `setjmp`, so runs are serialized on a private
+    `PythonGate`, on their own 8 MB-stack thread, and yt-dlp's subprocess
+    shim is re-installed first (`PythonBridge.refuseSubprocesses`) so
+    YoutubeDL-iOS can't call into it concurrently. Cancel truncates the
+    inputs (FFmpeg's signal flags persist across runs, so no signal is
+    sent). VideoToolbox sessions are invalidated in the background, so the
+    idle timer is disabled for the run, and a run that saw the app
+    backgrounded is retried (≤3 attempts) once the app is on screen again.
+  - **Mac**: a system `ffmpeg` (Homebrew paths, as for yt-dlp) that lists
+    `hevc_videotoolbox` in `-encoders`; checked once per session.
+    `MacYtDlp.videoChoice` reads the format list, offers native H.264
+    (direct, or video-only when ffmpeg can merge) plus VP9 webm conversions,
+    and downloads `video_id,audio_id` before converting.
+  - Conversions are offered only to jobs that ask (`VideoQuality.allowsConversion`
+    is `.ask` only) — a batch or a standing preference never starts one.
+    A failed conversion withdraws them for the session
+    (`VideoConverter.withdraw`), and the picker's footer says why.
+  - Both extractors offer them: YouTubeKit (`StreamKind.convertedVideo` /
+    `.conversionAudio`) and yt-dlp's forced-client path
+    (`downloadPlayable` → `downloadConverted`); the yt-dlp default path
+    always reads the full ladder for an `.ask` job when conversions are on
+    offer, since its default selection holds no VP9. YouTubeKit's
+    `mimeType` carries no codecs (and `codec` only when it has no dot), so
+    its streams are classified by the `itag` in their URL
+    (`YouTubeKitExtractor.codecs(of:)`).
+  - When a capped job's default extraction settled on nothing within the
+    cap, the full ladder is read rather than "degrading" upward.
 - **Resolution picker**: asked once per hand-queued video *after* extraction,
   from the renditions actually offered (`VideoQualityChooser`, memoized per
   URL for 10 min). **Only a choice downloads**: Cancel, a swipe down,
@@ -215,8 +254,12 @@ link ─► CompositeExtractor (Vimeo → YouTubeKit → yt-dlp) ─► AudioStr
   that up via `isCancellation` (yt-dlp's outer catch rethrows it unwrapped) and
   the job ends Cancelled. A declined question isn't memoized. Questions queue
   one at a time (FIFO, half-second hand-over between sheets); none is skipped
-  in favour of the standing preference. The footer names taller renditions
-  withheld for codec (`withheld:`). Batches use the last choice. The sheet is
+  in favour of the standing preference. Conversion rows read
+  "VP9 → HEVC · size · converted on this device" and sort below a native row
+  of the same height; the footer explains what a conversion costs
+  (`VideoConverter.pickerNote`), names taller renditions withheld for codec
+  (`withheld:`), and, when conversions are unavailable, why. Batches use the
+  last choice. The sheet is
   presented from `RootView` (and from inside the Player cover while it is up).
 - **`MediaDuration`** reads a file's length twice (container and decoded
   frames) to catch AVFoundation's HE-AAC/SBR ~2× over-read; the recorded
@@ -362,9 +405,14 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
 - Live Activity updates while locked and its buttons on a locked phone.
 - `TabBarLongPress` depends on UIKit's tab-bar view tree; on an unrecognised
   layout it falls back to equal-width items (exact for the centre item).
-- The AV1 path (4K on A17 Pro / M3+): AVPlayer playback is Apple-stated,
-  but passthrough muxing of `av01` into `.mp4` and `isDecodable` on those
-  files have not been checked on a device. The session withdrawal is the
-  safety net.
+- VP9 → HEVC conversion: not yet built with the Apple SDKs or run on a
+  device. Unmeasured: how long a 4K conversion takes on an A15 or M1, its
+  battery and heat cost, and whether `hevc_videotoolbox` from the bundled
+  FFmpeg 6 opens at 2160p60 on an A15. If a non-YouTube yt-dlp extraction is
+  the first Python use of the session and starts while a conversion runs,
+  YoutubeDL-iOS's own ffmpeg shim could still be called concurrently. The
+  YouTubeKit video route had never matched a stream before the itag
+  classification, so it is newly live (403s fall through to yt-dlp as
+  before).
 - YouTube gating changes frequently: client order, PO tokens and the JS
   solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.

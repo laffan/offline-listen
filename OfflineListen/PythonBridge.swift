@@ -245,6 +245,24 @@ enum PythonBridge {
         #endif
     }
 
+    /// Puts the reject-all `Popen` shim back, if the interpreter is running.
+    /// `VideoConverter` calls this, holding the `PythonGate`, before each
+    /// in-process FFmpeg run: the wrapper's own shim, installed when the
+    /// session's first yt-dlp use was the wrapper's extraction rather than
+    /// `bootstrapAndConfigure`, would answer yt-dlp's `ffmpeg -version` by
+    /// running a second FFmpeg in this process alongside the conversion.
+    ///
+    /// It doesn't start the interpreter when nothing has: `isPythonRunning`
+    /// lags the wrapper's own start-up by a moment, and initializing twice
+    /// can fault. (A first-ever wrapper extraction that begins *during* a
+    /// conversion can still install its shim; it would also have to probe
+    /// ffmpeg mid-extraction, which the wrapper's explicit format string
+    /// doesn't ask yt-dlp to do.)
+    static func refuseSubprocesses() {
+        guard isPythonRunning else { return }
+        installFakePopen()
+    }
+
     /// Installs the callbacks and registers the plugin. Call at the top of the
     /// forced-client path. No-op after the first successful run.
     static func configureIfNeeded() {

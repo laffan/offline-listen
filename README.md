@@ -20,9 +20,14 @@ Scan and History modes, plus Find for genres, artists or Spotify.
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
 Choose audio or video; video asks which resolution, and only a choice
 downloads — Cancel or swipe the question away and the download is cancelled.
-YouTube serves anything above 1080p only as VP9 or AV1, so 4K is offered on
-devices that decode AV1 (A17 Pro / M3 and later — iPhone 15 Pro onward) and the
-picker says when a taller version exists that this device can't play.
+YouTube serves anything above 1080p only as VP9 or AV1, neither of which an
+iPhone 13 Pro or an M1 iPad Pro can play, so 1440p and 4K are offered as
+conversions: the picker marks those rows "VP9 → HEVC", and choosing one
+downloads the VP9 stream and re-encodes it to HEVC on the device. On iPhone and
+iPad the app has to stay open while it converts (it keeps the screen on, and
+picks up again if you switch away); on the Mac it needs Homebrew's ffmpeg
+(`brew install ffmpeg`). How long a 4K conversion takes on these devices hasn't
+been measured yet.
 Playlists and albums land in a folder of their own, and the queue keeps going
 in the background and across relaunches.
 

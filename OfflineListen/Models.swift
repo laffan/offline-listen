@@ -232,6 +232,13 @@ enum VideoQuality: String, Codable, CaseIterable, Identifiable {
     /// `ask`, which is a way of deciding rather than a resolution.
     static var presets: [VideoQuality] { allCases.filter { $0 != .ask } }
 
+    /// Whether a download may be offered renditions this device plays only
+    /// after converting them (VP9 → HEVC, `VideoConverter`) — YouTube's 1440p
+    /// and 4K. Only when someone is asked: a conversion takes minutes, warms
+    /// the phone and needs the app on screen, which a standing preference
+    /// applied to a whole playlist shouldn't commit to unasked.
+    var allowsConversion: Bool { self == .ask }
+
     /// The resolution cap, nil for `best` (and for an unresolved `ask`).
     var maxHeight: Int? {
         switch self {
@@ -258,36 +265,22 @@ enum VideoQuality: String, Codable, CaseIterable, Identifiable {
     /// below the cap, or — when everything on offer is above it — the lowest
     /// offered, so a strict cap degrades to "smallest available" rather than
     /// failing.
-    func pick<T>(from candidates: [T], height: (T) -> Int,
-                 preference: (T) -> Int = { _ in 0 }) -> T? {
-        Self.pick(from: candidates, maxHeight: maxHeight, height: height, preference: preference)
+    func pick<T>(from candidates: [T], height: (T) -> Int) -> T? {
+        Self.pick(from: candidates, maxHeight: maxHeight, height: height)
     }
 
     /// The same rule against a cap worked out at runtime — what a rendition
     /// chosen from the source's own list gives, which needn't be one of the
     /// tiers above (a source that offers 240p and nothing else, say).
-    ///
-    /// `preference` settles a tie between two renditions of the same height —
-    /// higher wins. Video passes `PlayableVideoCodec.preference`, so a 1080p
-    /// offered as both H.264 and AV1 comes down as H.264, and AV1 is taken
-    /// only where it's the one reaching a height nothing else does.
-    static func pick<T>(from candidates: [T], maxHeight: Int?, height: (T) -> Int,
-                        preference: (T) -> Int = { _ in 0 }) -> T? {
-        func shorter(_ a: T, _ b: T) -> Bool {
-            height(a) != height(b) ? height(a) < height(b) : preference(a) < preference(b)
-        }
+    static func pick<T>(from candidates: [T], maxHeight: Int?, height: (T) -> Int) -> T? {
         guard let cap = maxHeight else {
-            return candidates.max(by: shorter)
+            return candidates.max(by: { height($0) < height($1) })
         }
         let within = candidates.filter { height($0) <= cap }
         if !within.isEmpty {
-            return within.max(by: shorter)
+            return within.max(by: { height($0) < height($1) })
         }
-        // The lowest height on offer — and at that height, still the
-        // preferred codec.
-        return candidates.min(by: {
-            height($0) != height($1) ? height($0) < height($1) : preference($0) > preference($1)
-        })
+        return candidates.min(by: { height($0) < height($1) })
     }
 }
 

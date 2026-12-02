@@ -1,6 +1,5 @@
 import Foundation
 import AVFoundation
-import VideoToolbox
 
 #if canImport(YoutubeDL)
 import YoutubeDL
@@ -76,86 +75,25 @@ func isCancellation(_ error: Error) -> Bool {
 
 /// Decides whether AVFoundation can actually *decode* a video codec on this
 /// device. YouTube increasingly serves video-only streams as AV1 (`av01`) or
-/// VP9, which AVFoundation can't decode on most iPhones — selecting one
-/// produces a file whose timeline scrubs but shows the QuickTime placeholder
-/// instead of a picture (and whose audio won't play either, because the
-/// undecodable video track poisons the whole item).
+/// VP9, which AVFoundation can't decode on the overwhelming majority of iPhones
+/// — selecting one produces a file whose timeline scrubs but shows the
+/// QuickTime placeholder instead of a picture (and whose audio won't play
+/// either, because the undecodable video track poisons the whole item). We
+/// keep this conservative: only H.264 (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`)
+/// are treated as playable. Devices new enough to decode AV1 (A17 Pro / M3+)
+/// are also offered H.264, so preferring it loses nothing in practice.
 ///
-/// H.264 (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`) are playable everywhere.
-/// **AV1** is playable where the hardware decodes it — A17 Pro / M3 and later
-/// (Apple: "through either AVPlayer or AVSampleBufferDisplayLayer"; there is
-/// no software AV1 video decoder) — and that is what makes anything above
-/// 1080p downloadable from YouTube at all: it serves H.264 up to 1080p and
-/// everything taller only as VP9 or AV1. **VP9** stays out on every device:
-/// iOS doesn't let third-party apps decode it.
+/// YouTube's H.264 stops at 1080p. Its taller renditions (VP9 or AV1 only)
+/// stay unplayable here; the SDR VP9 ones are offered instead as conversions,
+/// downloaded and re-encoded to HEVC by `VideoConverter`.
 enum PlayableVideoCodec {
-    /// `'av01'` as a `CMVideoCodecType`, spelled out so this doesn't hang on
-    /// the SDK constant's availability.
-    private static let av1CodecType: CMVideoCodecType = 0x6176_3031
-
-    /// Whether this device decodes AV1 in hardware — the whole question, since
-    /// there's no software fallback for video.
-    static let hardwareDecodesAV1: Bool = VTIsHardwareDecodeSupported(av1CodecType)
-
-    private static let av1Lock = NSLock()
-    private static var av1Withdrawn = false
-
-    /// Whether AV1 renditions are on offer right now: the hardware decodes
-    /// them, and none has failed to mux or read back this session.
-    static var acceptsAV1: Bool {
-        guard hardwareDecodesAV1 else { return false }
-        av1Lock.lock()
-        defer { av1Lock.unlock() }
-        return !av1Withdrawn
-    }
-
-    /// Stops offering AV1 for the rest of the session. Called when an AV1
-    /// download couldn't be muxed with its audio or came back undecodable —
-    /// the decoder being there doesn't guarantee every AVFoundation path
-    /// takes the codec, and the failure would repeat on every client the
-    /// recovery sweep tries next (each a full-size 4K download). With AV1
-    /// withdrawn, the next client re-selects among H.264/HEVC and the job
-    /// lands at 1080p instead of failing.
-    static func withdrawAV1(_ reason: String, category: String) {
-        av1Lock.lock()
-        let first = !av1Withdrawn
-        av1Withdrawn = true
-        av1Lock.unlock()
-        if first {
-            appLog("Not offering AV1 again this session: \(reason). Downloads fall back to H.264/HEVC (1080p at most on YouTube).",
-                   level: .warning, category: category)
-        }
-    }
-
     /// `codec` is a codecs string such as "avc1.640028", "av01.0.08M.08",
     /// "vp09.00.10.08", "hev1.1.6.L93.B0".
     static func isPlayable(codec: String?) -> Bool {
         let c = (codec ?? "").lowercased()
         if c.isEmpty || c == "none" { return false }
-        if c.hasPrefix("av01") { return acceptsAV1 }
         return c.hasPrefix("avc1") || c.hasPrefix("avc3") || c.hasPrefix("h264") || c.hasPrefix("mp4v")
             || c.hasPrefix("hvc1") || c.hasPrefix("hev1") || c.hasPrefix("h265")
-    }
-
-    /// Settles a tie between two renditions of the same height: H.264/HEVC
-    /// over AV1. Those files play on every Apple device (AirPlay, a synced
-    /// folder opened on an older Mac) and take the route this app has always
-    /// used; AV1 is worth it only where it is the one reaching a height
-    /// nothing else does. Higher is preferred.
-    static func preference(codec: String?) -> Int {
-        (codec ?? "").lowercased().hasPrefix("av01") ? 0 : 1
-    }
-
-    /// The same, read out of a `video/mp4; codecs="…"` mime type.
-    static func preference(mimeType: String?) -> Int {
-        (mimeType ?? "").lowercased().contains("av01") ? 0 : 1
-    }
-
-    /// Whether a downloaded file's video track is AV1 — so a failure further
-    /// down the line can be pinned on the codec rather than the download.
-    static func isAV1(_ track: AVAssetTrack) async -> Bool {
-        guard let descriptions = try? await track.load(.formatDescriptions) else { return false }
-        return descriptions.contains { CMFormatDescriptionGetMediaSubType($0) == av1CodecType }
     }
 
     /// Extracts the codecs value from a mimeType like
@@ -303,18 +241,6 @@ enum MediaVerifier {
         guard !tracks.isEmpty, duration.isFinite, duration > 0 else {
             throw ExtractorError.downloadFailed(
                 "The downloaded file isn't playable (no decodable \(isVideo ? "video" : "audio") track) — the stream was likely truncated or corrupted.")
-        }
-        // AV1 is only ever selected because the hardware said it decodes it
-        // (`PlayableVideoCodec.acceptsAV1`). Hold the file to that: an AV1
-        // track the system won't decode would land as a picture-less video.
-        // Failing here sends the job to another client, which — with AV1
-        // withdrawn — selects H.264/HEVC instead.
-        if isVideo, let track = tracks.first, await PlayableVideoCodec.isAV1(track) {
-            let decodable = (try? await track.load(.isDecodable)) ?? true
-            guard decodable else {
-                PlayableVideoCodec.withdrawAV1("an AV1 download wouldn't decode on this device", category: category)
-                throw ExtractorError.downloadFailed("The AV1 video won't decode on this device.")
-            }
         }
         appLog("Verified playable \(isVideo ? "video" : "audio") · \(Int(duration))s · \(size / 1024) KB",
                level: .debug, category: category)
@@ -951,22 +877,25 @@ final class YoutubeDLExtractor: MediaExtractor {
             // rendition. When the job asked to choose and there's nothing to
             // choose between, read the client's whole format list the way the
             // recovery does. It's a second resolve, paid only on a download
-            // that asked, and only when the first answer was too thin.
+            // that asked, and only when the first answer was too thin — which
+            // it always is when conversions are on offer, since the VP9
+            // renditions they'd come from are in the ladder, not in this list.
             //
-            // The same goes for a preference the settled-on list can't meet.
-            // Where AV1 decodes, that selector's pick is usually a 4K AV1
-            // stream and nothing else; a job capped at 1080p would otherwise
-            // "degrade" upward to it (`VideoQuality.pick` takes the lowest on
-            // offer when everything is above the cap), when the 1080p H.264
-            // it asked for is there in the ladder.
+            // The same goes for a preference the settled-on list can't meet:
+            // a job capped at 720p whose list holds only a 1080p would
+            // otherwise "degrade" upward to it (`VideoQuality.pick` takes the
+            // lowest on offer when everything is above the cap), when the
+            // 720p it asked for is there in the ladder.
             #if canImport(PythonKit)
-            let tooThinToAsk = quality == .ask && Set(playable.compactMap(\.height)).count < 2
+            let conversionsOffered = await VideoConverter.offered(for: quality)
+            let tooThinToAsk = quality == .ask
+                && (Set(playable.compactMap(\.height)).count < 2 || conversionsOffered)
             let nothingWithinCap = quality.maxHeight.map { cap in
                 !playable.contains { ($0.height ?? 0) <= cap }
             } ?? false
             if tooThinToAsk || nothingWithinCap {
                 appLog(tooThinToAsk
-                       ? "The default extraction settled on \(playable.count) rendition(s) — reading the full ladder so there's something to choose from."
+                       ? "The default extraction settled on \(playable.count) rendition(s) — reading the full ladder so there's something to choose from\(conversionsOffered ? ", conversions included" : "")."
                        : "The default extraction settled on nothing at or below \(quality.displayName) — reading the full ladder for one that is.",
                        category: category)
                 if let chosen = try await extractViaForcedClients(
@@ -1001,8 +930,7 @@ final class YoutubeDLExtractor: MediaExtractor {
                                        needsMerge: $0.isVideoOnly, bytes: $0.filesize)
                     })
             guard let video = VideoQuality.pick(from: playable, maxHeight: cap,
-                                                height: { $0.height ?? 0 },
-                                                preference: { PlayableVideoCodec.preference(codec: $0.vcodec) }) else {
+                                                height: { $0.height ?? 0 }) else {
                 throw ExtractorError.noVideoFormat
             }
             chosen = video
@@ -1532,6 +1460,11 @@ final class YoutubeDLExtractor: MediaExtractor {
         let abr: Double
         let progressive: Bool
         let headers: [String: String]
+        /// Frame rate, total bitrate (kbps) and declared size, where the dict
+        /// carries them — for the picker's rows and a conversion's bitrate.
+        var fps: Double? = nil
+        var tbr: Double? = nil
+        var filesize: Int? = nil
 
         var hasVideo: Bool { vcodec != "none" && !vcodec.isEmpty }
         var hasAudio: Bool { acodec != "none" && !acodec.isEmpty }
@@ -1571,7 +1504,10 @@ final class YoutubeDLExtractor: MediaExtractor {
                     height: Int(format.get("height")),
                     abr: Double(format.get("abr")) ?? Double(Int(format.get("tbr")) ?? 0),
                     progressive: isProgressivePython(format),
-                    headers: headers))
+                    headers: headers,
+                    fps: Double(format.get("fps")) ?? Int(format.get("fps")).map { Double($0) },
+                    tbr: Double(format.get("tbr")) ?? Int(format.get("tbr")).map { Double($0) },
+                    filesize: Int(format.get("filesize")) ?? Int(format.get("filesize_approx"))))
             }
         }
         return ForcedInfo(title: String(info.get("title")),
@@ -1607,10 +1543,11 @@ final class YoutubeDLExtractor: MediaExtractor {
         return r
     }
 
-    /// Picks the tallest device-playable video — H.264/HEVC, or AV1 where the
-    /// hardware decodes it — (+ best m4a audio) from a resolved
-    /// forced-client snapshot and downloads + merges it. Returns nil if it has
-    /// no decodable, progressively-downloadable video.
+    /// Picks the tallest device-playable H.264/HEVC video (+ best m4a audio)
+    /// from a resolved forced-client snapshot and downloads + merges it — or,
+    /// when the job asked to choose and the choice reaches above that, the
+    /// SDR VP9 rendition, converted to HEVC (`VideoConverter`). Returns nil if
+    /// it has no decodable, progressively-downloadable video.
     private func downloadPlayable(from info: ForcedInfo,
                                   client: String,
                                   url: URL,
@@ -1624,6 +1561,15 @@ final class YoutubeDLExtractor: MediaExtractor {
             $0.hasVideo && $0.ext == "mp4" && PlayableVideoCodec.isPlayable(codec: $0.vcodec)
         }
         let audios = candidates.filter { $0.hasAudio && !$0.hasVideo && $0.ext == "m4a" }
+        // Taller than anything that plays as served, SDR VP9, within what the
+        // converter takes — YouTube's 1440p and 4K.
+        let tallestPlayable = videos.compactMap(\.height).max() ?? 0
+        let convertible = await VideoConverter.offered(for: quality)
+            ? candidates.filter {
+                $0.hasVideo && !$0.hasAudio && $0.ext == "webm" && VideoConverter.converts(codec: $0.vcodec)
+                    && ($0.height ?? 0) > tallestPlayable && ($0.height ?? 0) <= VideoConverter.maxHeight
+            }
+            : []
 
         // The recovery's list is a *different* set from the default
         // extraction's (a different player client), so it's offered on its own
@@ -1631,23 +1577,35 @@ final class YoutubeDLExtractor: MediaExtractor {
         // chooser answers from that rather than asking twice.
         // Throws `CancellationError` when the question is closed without a
         // choice, which stops the client sweep along with the download.
+        func rendition(_ format: ForcedFormat, converts: Bool = false) -> VideoRendition {
+            VideoRendition(id: format.formatID, height: format.height ?? 0,
+                           codec: PlayableVideoCodec.name(for: format.vcodec),
+                           needsMerge: !format.hasAudio, bytes: format.filesize,
+                           converts: converts)
+        }
         let cap = try await VideoQualityChooser.shared.cap(
             for: quality, url: url, title: info.title ?? url.absoluteString,
-            renditions: videos.map {
-                VideoRendition(id: $0.formatID, height: $0.height ?? 0,
-                               codec: PlayableVideoCodec.name(for: $0.vcodec),
-                               needsMerge: !$0.hasAudio, bytes: nil)
-            },
+            renditions: videos.map { rendition($0) } + convertible.map { rendition($0, converts: true) },
             withheld: info.formats
-                .filter { $0.hasVideo && !PlayableVideoCodec.isPlayable(codec: $0.vcodec) }
-                .map {
-                    VideoRendition(id: $0.formatID, height: $0.height ?? 0,
-                                   codec: PlayableVideoCodec.name(for: $0.vcodec),
-                                   needsMerge: !$0.hasAudio, bytes: nil)
-                })
-        guard let video = VideoQuality.pick(from: videos, maxHeight: cap,
-                                            height: { $0.height ?? 0 },
-                                            preference: { PlayableVideoCodec.preference(codec: $0.vcodec) }) else { return nil }
+                .filter { format in
+                    format.hasVideo && !PlayableVideoCodec.isPlayable(codec: format.vcodec)
+                        && !convertible.contains { $0.formatID == format.formatID }
+                }
+                .map { rendition($0) })
+        let native = VideoQuality.pick(from: videos, maxHeight: cap, height: { $0.height ?? 0 })
+        let vp9 = convertible
+            .filter { ($0.height ?? 0) <= (cap ?? .max) && ($0.height ?? 0) > (native?.height ?? 0) }
+            .max(by: { ($0.height ?? 0, $0.tbr ?? 0) < ($1.height ?? 0, $1.tbr ?? 0) })
+        // The audio a conversion takes: the m4a, else the best webm/Opus
+        // (re-encoded to AAC on the way).
+        let conversionAudio = audios.max(by: { $0.abr < $1.abr })
+            ?? candidates.filter { $0.hasAudio && !$0.hasVideo && $0.ext == "webm" }.max(by: { $0.abr < $1.abr })
+        if let vp9, let conversionAudio {
+            return try await downloadConverted(vp9, audio: conversionAudio, info: info, client: client, url: url,
+                                               category: category, onDownloadStart: onDownloadStart,
+                                               onProgress: onProgress)
+        }
+        guard let video = native else { return nil }
         let videoHeight = video.height ?? 0
         let audio = audios.max(by: { $0.abr < $1.abr })
         appLog("Recovery (\(client)) selected \(PlayableVideoCodec.name(for: video.vcodec)) video \(videoHeight)p\(cap.map { " (chose ≤\($0)p)" } ?? "") (\(video.vcodec))\(audio == nil ? " · no separate audio" : " + m4a audio")",
@@ -1657,8 +1615,7 @@ final class YoutubeDLExtractor: MediaExtractor {
         // a 2160p source looks like a bug rather than a codec ceiling. (Only
         // when nobody chose a lower height on purpose.)
         if cap == nil, let offered = offeredVideoHeight, offered >= videoHeight + 240 {
-            let undecodable = PlayableVideoCodec.acceptsAV1 ? "VP9" : "AV1/VP9"
-            appLog("Note: the highest resolution offered was \(offered)p, but only as \(undecodable), which this device can't decode — \(videoHeight)p is the best device-playable rendition available.",
+            appLog("Note: the highest resolution offered was \(offered)p, but only as AV1/VP9, which this device can't decode as served — \(videoHeight)p is the tallest that plays without converting. (Choosing the quality offers VP9 up to 2160p as a conversion.)",
                    level: .warning, category: category)
         }
 
@@ -1686,6 +1643,58 @@ final class YoutubeDLExtractor: MediaExtractor {
         appLog("Recovery download finished: \(dest.lastPathComponent)\(size.map { " (\($0 / 1024) KB)" } ?? "")",
                level: .success, category: category)
         return ExtractedMedia(fileURL: dest, title: title, duration: duration, isVideo: true)
+    }
+
+    /// The conversion half of `downloadPlayable`: downloads a VP9 rendition
+    /// and its audio, converts them to one HEVC MP4, and verifies it.
+    private func downloadConverted(_ video: ForcedFormat,
+                                   audio: ForcedFormat,
+                                   info: ForcedInfo,
+                                   client: String,
+                                   url: URL,
+                                   category: String,
+                                   onDownloadStart: @escaping () -> Void,
+                                   onProgress: @escaping (Double) -> Void) async throws -> ExtractedMedia? {
+        guard let videoRequest = Self.request(for: video),
+              let audioRequest = Self.request(for: audio) else { return nil }
+        let height = video.height ?? 0
+        let audioIsAAC = audio.ext == "m4a"
+        appLog("Recovery (\(client)) selected VP9 video \(height)p (\(video.vcodec)) + \(audioIsAAC ? "m4a" : audio.acodec) audio — converting to HEVC after the download",
+               level: .success, category: category)
+
+        let videoDest = AppPaths.work.appendingPathComponent("\(UUID().uuidString).webm")
+        let audioDest = AppPaths.work.appendingPathComponent("\(UUID().uuidString).\(audio.ext.isEmpty ? "m4a" : audio.ext)")
+        appLog("Downloading the VP9 stream in chunks\(video.filesize.map { " (~\($0 / 1024 / 1024) MB)" } ?? "")…", category: category)
+        onDownloadStart()
+        do {
+            try await AudioStreamDownloader.download(
+                baseRequest: videoRequest, expectedSize: video.filesize, to: videoDest, category: category,
+                refresh: forcedClientRefresher(url: url, label: client, formatID: video.formatID, category: category),
+                onProgress: onProgress)
+            appLog("Downloading the audio to go with it…", category: category)
+            try await AudioStreamDownloader.download(
+                baseRequest: audioRequest, expectedSize: audio.filesize, to: audioDest, category: category,
+                refresh: forcedClientRefresher(url: url, label: client, formatID: audio.formatID, category: category),
+                onProgress: { _ in })
+        } catch {
+            try? FileManager.default.removeItem(at: videoDest)
+            try? FileManager.default.removeItem(at: audioDest)
+            throw error
+        }
+
+        let reportedDuration = info.duration
+        let dest = try await VideoConverter.convertToHEVC(
+            video: videoDest, audio: audioDest, audioIsAAC: audioIsAAC,
+            height: height, fps: video.fps, sourceKbps: video.tbr,
+            duration: reportedDuration > 0 ? reportedDuration : nil,
+            category: category, onProgress: onProgress)
+
+        let verifiedDuration = try await MediaVerifier.verify(dest, isVideo: true, category: category)
+        let duration = reportedDuration > 0 ? reportedDuration : verifiedDuration
+        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? nil
+        appLog("Recovery download finished: \(dest.lastPathComponent)\(size.map { " (\($0 / 1024) KB)" } ?? "")",
+               level: .success, category: category)
+        return ExtractedMedia(fileURL: dest, title: info.title ?? url.absoluteString, duration: duration, isVideo: true)
     }
 
     /// Audio counterpart to `downloadPlayable`: picks the best audio from a

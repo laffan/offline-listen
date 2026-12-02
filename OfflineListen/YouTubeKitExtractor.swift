@@ -34,7 +34,9 @@ final class YouTubeKitExtractor: MediaExtractor {
     /// rules in `extractMedia` so a mid-download refresh re-picks consistently.
     private enum StreamKind {
         case video          // tallest device-playable H.264/HEVC mp4
+        case convertedVideo // tallest SDR VP9 webm, converted to HEVC after download
         case audioOnly      // best audio-only (m4a preferred)
+        case conversionAudio // audio for a conversion: m4a, else webm/opus
         case muxedSmallest  // smallest muxed mp4 (audio-extraction fallback)
     }
 
@@ -48,15 +50,78 @@ final class YouTubeKitExtractor: MediaExtractor {
     }
 
     #if canImport(YouTubeKit)
-    /// The three stream-selection rules, defined once and used by both the
-    /// initial pick in `extractMedia` and the mid-download refresher, so the
-    /// two can't drift apart. Audio is restricted to mp4/m4a — AVFoundation
+    // MARK: What each format is
+
+    /// YouTube's `itag`s for H.264 video — adaptive (144p–4320p, 60 fps rungs
+    /// included) and the legacy muxed mp4s. Each itag names one codec and one
+    /// rung of the ladder, and has for years (yt-dlp's `_formats` table).
+    private static let h264Itags: Set<Int> = [133, 134, 135, 136, 137, 138, 160, 212, 264, 266, 298, 299,
+                                              18, 22, 59, 78]
+    /// AV1 (`av01`), every rung.
+    private static let av1Itags: Set<Int> = Set(394...402).union([571]).union(Set(694...702))
+    /// VP9 profile 2 — 10-bit HDR.
+    private static let vp9HDRItags: Set<Int> = Set(330...337)
+    /// The muxed (video + audio) ones among them.
+    private static let muxedItags: Set<Int> = [17, 18, 22, 36, 43, 59, 78]
+
+    private static func itag(of url: URL?) -> Int? {
+        guard let url, let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        return components.queryItems?.first(where: { $0.name == "itag" })?.value.flatMap { Int($0) }
+    }
+
+    /// A video format's codecs string, as near as can be told.
+    ///
+    /// YouTubeKit (at the revision pinned here) keeps only the part of
+    /// YouTube's `mimeType` before the `;`, and of the codecs only a value
+    /// with no dot in it: "vp9" survives, but "avc1.640028" and
+    /// "av01.0.08M.08" both arrive as a bare `video/mp4` — so the
+    /// mime-type check alone took every stream as unplayable, and every video
+    /// download went on to yt-dlp. The stream URL's `itag` settles it.
+    static func codecs(of format: VideoDownloadFormat) -> String? {
+        if let mime = format.mimeType, let range = mime.range(of: "codecs=") {
+            return mime[range.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+        }
+        if let codec = format.codec, !codec.isEmpty { return codec }
+        guard let itag = itag(of: format.url) else { return nil }
+        if h264Itags.contains(itag) { return "avc1" }
+        if av1Itags.contains(itag) { return "av01" }
+        if vp9HDRItags.contains(itag) { return "vp09.02" }
+        return nil
+    }
+
+    private static func isMP4(_ format: VideoDownloadFormat) -> Bool {
+        (format.mimeType ?? "").contains("mp4")
+    }
+
+    private static func isMuxed(_ format: VideoDownloadFormat) -> Bool {
+        if let mime = format.mimeType, mime.contains(",") { return true }
+        return itag(of: format.url).map(muxedItags.contains) ?? false
+    }
+
+    // MARK: Choosing
+
+    /// The stream-selection rules, defined once and used by both the initial
+    /// pick in `extractMedia` and the mid-download refresher, so the two
+    /// can't drift apart. Audio is restricted to mp4/m4a — AVFoundation
     /// can't decode the webm/opus streams YouTube also offers, so a webm pick
     /// would download completely and then fail verification; videos with no
     /// m4a audio route to the muxed-mp4 + extraction fallback instead.
     private static func playableVideos(_ videoFormats: [VideoDownloadFormat]) -> [VideoDownloadFormat] {
         videoFormats.filter {
-            $0.url != nil && ($0.mimeType ?? "").contains("mp4") && PlayableVideoCodec.isPlayable(mimeType: $0.mimeType)
+            $0.url != nil && isMP4($0) && PlayableVideoCodec.isPlayable(codec: codecs(of: $0))
+        }
+    }
+
+    /// The SDR VP9 renditions taller than anything that plays as served, up
+    /// to what `VideoConverter` takes — YouTube's 1440p and 4K, offered as
+    /// conversions.
+    private static func convertibleVideos(_ videoFormats: [VideoDownloadFormat]) -> [VideoDownloadFormat] {
+        let tallestPlayable = playableVideos(videoFormats).compactMap(\.height).max() ?? 0
+        return videoFormats.filter {
+            guard $0.url != nil, ($0.mimeType ?? "").contains("webm"),
+                  VideoConverter.converts(codec: codecs(of: $0)),
+                  let height = $0.height else { return false }
+            return height > tallestPlayable && height <= VideoConverter.maxHeight
         }
     }
 
@@ -66,14 +131,33 @@ final class YouTubeKitExtractor: MediaExtractor {
     private static func pickBestVideo(_ videoFormats: [VideoDownloadFormat],
                                       maxHeight: Int?) -> VideoDownloadFormat? {
         VideoQuality.pick(from: playableVideos(videoFormats), maxHeight: maxHeight,
-                          height: { $0.height ?? 0 },
-                          preference: { PlayableVideoCodec.preference(mimeType: $0.mimeType) })
+                          height: { $0.height ?? 0 })
+    }
+
+    /// The tallest conversion within the cap — never one above it, unlike
+    /// `pickBestVideo`'s fallback to the lowest on offer: a conversion is only
+    /// worth its cost when it's what was asked for.
+    private static func pickConvertible(_ videoFormats: [VideoDownloadFormat],
+                                        maxHeight: Int?) -> VideoDownloadFormat? {
+        convertibleVideos(videoFormats)
+            .filter { ($0.height ?? 0) <= (maxHeight ?? .max) }
+            .max(by: { ($0.height ?? 0, $0.averageBitrate ?? 0) < ($1.height ?? 0, $1.averageBitrate ?? 0) })
     }
 
     private static func pickBestAudio(_ audioFormats: [AudioOnlyFormat]) -> AudioOnlyFormat? {
         audioFormats
             .filter { $0.url != nil && ($0.mimeType ?? "").contains("mp4") }
             .max(by: { ($0.averageBitrate ?? 0) < ($1.averageBitrate ?? 0) })
+    }
+
+    /// Audio for a conversion: the m4a, copied as it is, or — where a video
+    /// has none — the best webm/Opus, which the conversion re-encodes to AAC.
+    private static func pickConversionAudio(_ audioFormats: [AudioOnlyFormat]) -> (format: AudioOnlyFormat, isAAC: Bool)? {
+        if let m4a = pickBestAudio(audioFormats) { return (m4a, true) }
+        let webm = audioFormats
+            .filter { $0.url != nil && ($0.mimeType ?? "").contains("webm") }
+            .max(by: { ($0.averageBitrate ?? 0) < ($1.averageBitrate ?? 0) })
+        return webm.map { ($0, false) }
     }
 
     private static func pickSmallestMuxed(_ videoFormats: [VideoDownloadFormat]) -> VideoDownloadFormat? {
@@ -112,9 +196,9 @@ final class YouTubeKitExtractor: MediaExtractor {
         if let matchingLength {
             let exact: URL?
             switch kind {
-            case .video, .muxedSmallest:
+            case .video, .convertedVideo, .muxedSmallest:
                 exact = videoFormats.first { $0.url != nil && $0.contentLength == matchingLength }?.url
-            case .audioOnly:
+            case .audioOnly, .conversionAudio:
                 exact = audioFormats.first { $0.url != nil && $0.contentLength == matchingLength }?.url
             }
             guard let exact else {
@@ -128,8 +212,10 @@ final class YouTubeKitExtractor: MediaExtractor {
         let streamURL: URL?
         switch kind {
         case .video: streamURL = Self.pickBestVideo(videoFormats, maxHeight: maxHeight)?.url
+        case .convertedVideo: streamURL = Self.pickConvertible(videoFormats, maxHeight: maxHeight)?.url
         case .muxedSmallest: streamURL = Self.pickSmallestMuxed(videoFormats)?.url
         case .audioOnly: streamURL = Self.pickBestAudio(audioFormats)?.url
+        case .conversionAudio: streamURL = Self.pickConversionAudio(audioFormats)?.format.url
         }
         return streamURL.map(Self.userAgentRequest)
     }
@@ -168,7 +254,7 @@ final class YouTubeKitExtractor: MediaExtractor {
         // Log every discovered format so we can see what's available.
         appLog("Info: \"\(title)\" · \(videoFormats.count) video, \(audioFormats.count) audio", level: .success, category: category)
         for v in videoFormats.prefix(20) {
-            appLog("· video \(v.quality ?? "?") \(v.mimeType ?? "?") len=\(v.contentLength.map(String.init) ?? "?") url=\(v.url != nil)", level: .debug, category: category)
+            appLog("· video \(v.quality ?? "?") \(v.mimeType ?? "?") \(Self.codecs(of: v) ?? "codec?") itag=\(Self.itag(of: v.url).map(String.init) ?? "?") len=\(v.contentLength.map(String.init) ?? "?") url=\(v.url != nil)", level: .debug, category: category)
         }
         for a in audioFormats.prefix(20) {
             appLog("· audio \(a.mimeType ?? "?") \(Int(a.averageBitrate ?? 0) / 1000)kbps len=\(a.contentLength.map(String.init) ?? "?") url=\(a.url != nil)", level: .debug, category: category)
@@ -201,6 +287,9 @@ final class YouTubeKitExtractor: MediaExtractor {
         /// The height the download settled on, so a mid-download re-resolve
         /// selects by the same rule rather than drifting to a taller stream.
         var videoCap: Int?
+        /// Set when the pick is a VP9 rendition to convert after downloading.
+        var conversion: (audio: AudioOnlyFormat, audioIsAAC: Bool, height: Int,
+                         fps: Double?, kbps: Double?)?
 
         if mode == .video {
             // Best MP4 with video AVFoundation can decode, honouring the
@@ -208,43 +297,70 @@ final class YouTubeKitExtractor: MediaExtractor {
             // resolution picked off this list once it was known (a video-only
             // rendition is downloaded with the best audio and merged, which is
             // what makes the taller ones offerable at all). AV1/VP9 streams
-            // (which YouTube often offers) play as a blank QuickTime
-            // placeholder on iOS, so restrict to H.264/HEVC — plus AV1 where
-            // the hardware decodes it (`PlayableVideoCodec`).
-            //
-            // A muxed stream lists two codecs ("avc1…, mp4a…"); a video-only
-            // one lists a single codec, and gets the best audio merged in. The
-            // comma is the only signal here, and it only decides a caption,
-            // never the download.
-            func rendition(_ format: VideoDownloadFormat) -> VideoRendition {
+            // play as a blank QuickTime placeholder here, so only H.264/HEVC
+            // is taken as served; above that, when the job asked to choose
+            // and a converter is there, the SDR VP9 renditions are offered as
+            // conversions to HEVC (`VideoConverter`).
+            let playable = Self.playableVideos(videoFormats)
+            let convertible = await VideoConverter.offered(for: quality) ? Self.convertibleVideos(videoFormats) : []
+            func rendition(_ format: VideoDownloadFormat, converts: Bool = false) -> VideoRendition {
                 VideoRendition(id: format.url?.absoluteString ?? UUID().uuidString,
                                height: format.height ?? 0,
-                               codec: PlayableVideoCodec.name(forMimeType: format.mimeType),
-                               needsMerge: !(format.mimeType ?? "").contains(","),
-                               bytes: format.contentLength)
+                               codec: PlayableVideoCodec.name(for: Self.codecs(of: format)),
+                               needsMerge: !Self.isMuxed(format),
+                               bytes: format.contentLength,
+                               converts: converts)
             }
             // Throws `CancellationError` when the question is closed without
             // a choice — which the composite passes up without falling back.
             videoCap = try await VideoQualityChooser.shared.cap(
                 for: quality, url: url, title: title,
-                renditions: Self.playableVideos(videoFormats).map(rendition),
+                renditions: playable.map { rendition($0) } + convertible.map { rendition($0, converts: true) },
                 withheld: videoFormats
-                    .filter { !PlayableVideoCodec.isPlayable(mimeType: $0.mimeType) }
-                    .map(rendition))
-            guard let video = Self.pickBestVideo(videoFormats, maxHeight: videoCap), let videoURL = video.url else {
-                let mp4Video = videoFormats.filter { $0.url != nil && ($0.mimeType ?? "").contains("mp4") }
-                let offered = Set(mp4Video.compactMap { $0.mimeType }).sorted().joined(separator: " | ")
-                appLog("No device-playable video stream (need H.264/HEVC) — offered: \(offered.isEmpty ? "none" : offered)",
-                       level: .error, category: category)
-                throw ExtractorError.unplayableVideoCodec(offered.isEmpty ? "none" : offered)
+                    .filter { format in
+                        !PlayableVideoCodec.isPlayable(codec: Self.codecs(of: format))
+                            && !convertible.contains { $0.url == format.url }
+                    }
+                    .map { rendition($0) })
+            let native = Self.pickBestVideo(videoFormats, maxHeight: videoCap)
+            // A conversion only when one was on offer and the choice reaches
+            // above everything that plays as served.
+            let vp9 = convertible.isEmpty ? nil : Self.pickConvertible(videoFormats, maxHeight: videoCap)
+                .flatMap { (vp9: VideoDownloadFormat) -> VideoDownloadFormat? in
+                    (vp9.height ?? 0) > (native?.height ?? 0) ? vp9 : nil
+                }
+            let conversionAudio = Self.pickConversionAudio(audioFormats)
+            if let vp9, let vp9URL = vp9.url, let conversionAudio, conversionAudio.format.url != nil {
+                mediaURL = vp9URL
+                ext = "webm"
+                expectedSize = vp9.contentLength
+                chosenKind = .convertedVideo
+                conversion = (conversionAudio.format, conversionAudio.isAAC, vp9.height ?? 0,
+                              vp9.fps.map { Double($0) }, vp9.averageBitrate.map { Double($0) / 1000 })
+                let sizeHint = vp9.contentLength.map { " · ~\($0 / 1024 / 1024) MB" } ?? " · size unknown"
+                appLog("Selected VP9 video (\(vp9.quality ?? "?"))\(sizeHint) + \(conversionAudio.isAAC ? "m4a" : "Opus") audio — converting to HEVC after the download",
+                       category: category)
+            } else {
+                if vp9 != nil {
+                    appLog("The VP9 rendition has no audio stream to go with it — taking the tallest that plays as served instead.",
+                           level: .warning, category: category)
+                }
+                guard let video = native, let videoURL = video.url else {
+                    let offered = Set(videoFormats.filter { $0.url != nil }.map {
+                        "\($0.mimeType ?? "?") \(Self.codecs(of: $0) ?? "?")"
+                    }).sorted().joined(separator: " | ")
+                    appLog("No device-playable video stream (need H.264/HEVC) — offered: \(offered.isEmpty ? "none" : offered)",
+                           level: .error, category: category)
+                    throw ExtractorError.unplayableVideoCodec(offered.isEmpty ? "none" : offered)
+                }
+                mediaURL = videoURL
+                ext = "mp4"
+                expectedSize = video.contentLength
+                chosenKind = .video
+                mergeAudioRequest = bestAudio?.url.map(Self.userAgentRequest)
+                let sizeHint = video.contentLength.map { " · ~\($0 / 1024 / 1024) MB" } ?? " · size unknown"
+                appLog("Selected video (\(video.quality ?? "?")) \(video.mimeType ?? "?") \(Self.codecs(of: video) ?? "")\(sizeHint)\(bestAudio == nil ? " · no audio-only stream found to merge" : "")", category: category)
             }
-            mediaURL = videoURL
-            ext = "mp4"
-            expectedSize = video.contentLength
-            chosenKind = .video
-            mergeAudioRequest = bestAudio?.url.map(Self.userAgentRequest)
-            let sizeHint = video.contentLength.map { " · ~\($0 / 1024 / 1024) MB" } ?? " · size unknown"
-            appLog("Selected video (\(video.quality ?? "?")) \(video.mimeType ?? "?")\(sizeHint)\(bestAudio == nil ? " · no audio-only stream found to merge" : "")", category: category)
         } else if let chosen = bestAudio, let chosenURL = chosen.url {
             mediaURL = chosenURL
             ext = "m4a"
@@ -285,7 +401,35 @@ final class YouTubeKitExtractor: MediaExtractor {
             onProgress: onProgress
         )
 
-        if mode == .video {
+        if let conversion, let audioURL = conversion.audio.url {
+            let audioDest = AppPaths.work.appendingPathComponent(
+                "\(UUID().uuidString).\(conversion.audioIsAAC ? "m4a" : "webm")")
+            let audioLength = conversion.audio.contentLength
+            appLog("Downloading the audio to go with it…", category: category)
+            do {
+                try await AudioStreamDownloader.download(
+                    baseRequest: Self.userAgentRequest(audioURL),
+                    expectedSize: audioLength,
+                    to: audioDest,
+                    category: category,
+                    refresh: { [self] in
+                        try await freshMediaRequest(videoID: videoID, kind: .conversionAudio, maxHeight: nil,
+                                                    matchingLength: audioLength, category: category)
+                    },
+                    onProgress: { _ in }
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+                try? FileManager.default.removeItem(at: audioDest)
+                throw error
+            }
+            let seconds = (conversion.audio.contentDuration ?? videoFormats.compactMap(\.contentDuration).first)
+                .map { Double($0) / 1000 }
+            dest = try await VideoConverter.convertToHEVC(
+                video: dest, audio: audioDest, audioIsAAC: conversion.audioIsAAC,
+                height: conversion.height, fps: conversion.fps, sourceKbps: conversion.kbps,
+                duration: seconds, category: category, onProgress: onProgress)
+        } else if mode == .video {
             let mergeAudioLength = bestAudio?.contentLength
             dest = try await VideoMerger.ensureAudio(
                 videoFile: dest, audioRequest: mergeAudioRequest,
