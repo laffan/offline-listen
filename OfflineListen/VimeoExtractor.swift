@@ -93,7 +93,7 @@ final class VimeoExtractor: MediaExtractor {
         // Progressive first when Vimeo still offers it — a direct MP4 is a
         // plain ranged download, and (for audio) a small one to extract from.
         if !progressive.isEmpty {
-            return try await downloadProgressive(progressive, name: name, duration: reportedDuration,
+            return try await downloadProgressive(progressive, name: name, source: url, duration: reportedDuration,
                                                  mode: mode, quality: quality, category: category,
                                                  onDownloadStart: onDownloadStart, onProgress: onProgress)
         }
@@ -116,6 +116,8 @@ final class VimeoExtractor: MediaExtractor {
                                                     headers: Self.streamHeaders,
                                                     mode: mode,
                                                     quality: quality,
+                                                    title: name,
+                                                    source: url,
                                                     to: scratch,
                                                     category: category,
                                                     onProgress: onProgress)
@@ -134,6 +136,7 @@ final class VimeoExtractor: MediaExtractor {
     /// uses when a site has no audio-only format).
     private func downloadProgressive(_ files: [VimeoConfig.ProgressiveFile],
                                      name: String,
+                                     source: URL,
                                      duration: Double,
                                      mode: DownloadMode,
                                      quality: VideoQuality,
@@ -142,7 +145,13 @@ final class VimeoExtractor: MediaExtractor {
                                      onProgress: @escaping (Double) -> Void) async throws -> ExtractedMedia {
         let chosen: VimeoConfig.ProgressiveFile?
         if mode == .video {
-            chosen = quality.pick(from: files, height: { $0.height ?? 0 })
+            let cap = try await VideoQualityChooser.shared.cap(
+                for: quality, url: source, title: name,
+                renditions: files.map {
+                    VideoRendition(id: $0.url ?? UUID().uuidString, height: $0.height ?? 0,
+                                   codec: "MP4", needsMerge: false, bytes: nil)
+                })
+            chosen = VideoQuality.pick(from: files, maxHeight: cap, height: { $0.height ?? 0 })
         } else {
             chosen = files.min(by: { ($0.height ?? .max) < ($1.height ?? .max) })
         }

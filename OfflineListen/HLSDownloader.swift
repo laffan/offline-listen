@@ -41,6 +41,8 @@ enum HLSDownloader {
                          headers: [String: String],
                          mode: DownloadMode,
                          quality: VideoQuality,
+                         title: String,
+                         source: URL,
                          to destination: URL,
                          category: String,
                          onProgress: @escaping (Double) -> Void) async throws -> URL {
@@ -80,7 +82,16 @@ enum HLSDownloader {
         let candidates = playable.isEmpty ? master.variants : playable
         let variant: Variant?
         if mode == .video {
-            variant = quality.pick(from: candidates, height: { $0.height })
+            // Put to the user when the job asks (`title`/`source` name the
+            // question); any other preference answers without a prompt.
+            let cap = try await VideoQualityChooser.shared.cap(
+                for: quality, url: source, title: title,
+                renditions: candidates.map {
+                    VideoRendition(id: $0.url.absoluteString, height: $0.height,
+                                   codec: PlayableVideoCodec.name(for: $0.videoCodec),
+                                   needsMerge: $0.audioGroup != nil, bytes: nil)
+                })
+            variant = VideoQuality.pick(from: candidates, maxHeight: cap, height: { $0.height })
         } else {
             variant = candidates.min(by: { $0.bandwidth < $1.bandwidth })
         }
@@ -281,15 +292,22 @@ enum HLSDownloader {
         /// guaranteed order, so each entry is tested and the audio ones
         /// ignored; a variant that lists none is given the benefit of the doubt.
         var isDeviceDecodable: Bool {
+            guard !videoEntries.isEmpty else { return true }
+            return videoEntries.contains { PlayableVideoCodec.isPlayable(codec: $0) }
+        }
+
+        /// The video entry of `CODECS`, for naming the row in the quality
+        /// question.
+        var videoCodec: String? { videoEntries.first }
+
+        private var videoEntries: [String] {
             let entries = codecs.split(separator: ",").map {
                 $0.trimmingCharacters(in: .whitespaces).lowercased()
             }
             let audioPrefixes = ["mp4a", "opus", "ac-3", "ec-3", "alac", "flac"]
-            let videoEntries = entries.filter { entry in
+            return entries.filter { entry in
                 !audioPrefixes.contains { entry.hasPrefix($0) }
             }
-            guard !videoEntries.isEmpty else { return true }
-            return videoEntries.contains { PlayableVideoCodec.isPlayable(codec: $0) }
         }
     }
 

@@ -18,8 +18,11 @@ Scan and History modes, plus Find for genres, artists or Spotify.
 
 **Download** — paste a link (YouTube, Vimeo, SoundCloud and anything else
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
-Choose audio or video; video asks which resolution, and only a choice
-downloads — Cancel or swipe the question away and the download is cancelled.
+Choose audio or video. Every video you start asks which resolution — a pasted
+link (several links ask one after another), a search result, Convert to Video,
+Find Alternative, a restart — and only a choice downloads: Cancel or swipe the
+question away and the download is cancelled. Playlists and albums don't ask;
+they use the last resolution you chose.
 YouTube serves anything above 1080p only as VP9 or AV1, neither of which an
 iPhone 13 Pro or an M1 iPad Pro can play, so 1440p and 4K are offered as
 conversions: the picker marks those rows "VP9 → HEVC", and choosing one

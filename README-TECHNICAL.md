@@ -246,20 +246,33 @@ link ─► CompositeExtractor (Vimeo → YouTubeKit → yt-dlp) ─► AudioStr
     (`YouTubeKitExtractor.codecs(of:)`).
   - When a capped job's default extraction settled on nothing within the
     cap, the full ladder is read rather than "degrading" upward.
-- **Resolution picker**: asked once per hand-queued video *after* extraction,
-  from the renditions actually offered (`VideoQualityChooser`, memoized per
-  URL for 10 min). **Only a choice downloads**: Cancel, a swipe down,
-  `onDisappear`, the 5-minute timeout, or the job's own Cancel answer
-  `.declined`, and `cap(...)` throws `CancellationError` — every layer passes
-  that up via `isCancellation` (yt-dlp's outer catch rethrows it unwrapped) and
-  the job ends Cancelled. A declined question isn't memoized. Questions queue
-  one at a time (FIFO, half-second hand-over between sheets); none is skipped
-  in favour of the standing preference. Conversion rows read
+- **Resolution picker**: every single video job asks (`enqueue`'s
+  `asksQuality` defaults to true; `enqueueLinks` asks for each video link;
+  only `enqueueBatch` — playlist children, album tracks, Browse's bulk
+  download — takes the standing preference). It asks *after* extraction, from
+  the renditions actually offered (`VideoQualityChooser`), once per job: the
+  answer lives on the job (`DownloadJob.qualityChoice`, reached through the
+  task-local `VideoQualityScope` that `run` sets) so the later passes of the
+  same download (YouTubeKit, yt-dlp default, each forced client, HLS) reuse
+  it, and it's saved in `downloads.json` so a relaunch-resumed job neither
+  re-asks nor loses a conversion choice. Nothing carries between jobs: the
+  same URL queued again asks again. A one-row list still asks; an empty one
+  doesn't (that pass fails and the next asks). YouTubeKit hands a list with
+  fewer than two heights to yt-dlp unasked, since that's what a stripped
+  response looks like. Vimeo's progressive files and HLS masters (Vimeo's
+  and yt-dlp's) ask too. On iOS a question waits for the app to be active
+  before it's shown (a background-window resume can reach one). **Only a
+  choice downloads**: Cancel, a swipe down, `onDisappear`, the 5-minute
+  timeout, or the job's own Cancel answer `.declined`, and `cap(...)` throws
+  `CancellationError` — every layer passes that up via `isCancellation`
+  (yt-dlp's outer catch rethrows it unwrapped) and the job ends Cancelled.
+  Questions queue one at a time (FIFO, half-second hand-over between
+  sheets). Each question logs why it has no conversion rows (`Queue`:
+  "No conversions offered: …"). Conversion rows read
   "VP9 → HEVC · size · converted on this device" and sort below a native row
   of the same height; the footer explains what a conversion costs
   (`VideoConverter.pickerNote`), names taller renditions withheld for codec
-  (`withheld:`), and, when conversions are unavailable, why. Batches use the
-  last choice. The sheet is
+  (`withheld:`), and, when conversions are unavailable, why. The sheet is
   presented from `RootView` (and from inside the Player cover while it is up).
 - **`MediaDuration`** reads a file's length twice (container and decoded
   frames) to catch AVFoundation's HE-AAC/SBR ~2× over-read; the recorded

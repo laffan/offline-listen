@@ -253,7 +253,7 @@ final class YouTubeKitExtractor: MediaExtractor {
 
         // Log every discovered format so we can see what's available.
         appLog("Info: \"\(title)\" · \(videoFormats.count) video, \(audioFormats.count) audio", level: .success, category: category)
-        for v in videoFormats.prefix(20) {
+        for v in videoFormats {
             appLog("· video \(v.quality ?? "?") \(v.mimeType ?? "?") \(Self.codecs(of: v) ?? "codec?") itag=\(Self.itag(of: v.url).map(String.init) ?? "?") len=\(v.contentLength.map(String.init) ?? "?") url=\(v.url != nil)", level: .debug, category: category)
         }
         for a in audioFormats.prefix(20) {
@@ -310,6 +310,17 @@ final class YouTubeKitExtractor: MediaExtractor {
                                needsMerge: !Self.isMuxed(format),
                                bytes: format.contentLength,
                                converts: converts)
+            }
+            // A list with one height or none is what a stripped-down response
+            // looks like (adaptive streams without URLs, a lone 360p muxed
+            // stream). Asking from it would offer one row where yt-dlp, next
+            // in line, reads the whole ladder — so unless this download has
+            // already been answered, leave the question to it.
+            let offeredHeights = Set((playable + convertible).compactMap(\.height))
+            if quality == .ask, offeredHeights.count < 2, await VideoQualityScope.current?.recall() == nil {
+                appLog("YouTubeKit lists \(offeredHeights.count == 0 ? "no quality" : "one quality") this device can play — leaving the choice to yt-dlp, which reads the full list.",
+                       level: .warning, category: category)
+                throw ExtractorError.noVideoFormat
             }
             // Throws `CancellationError` when the question is closed without
             // a choice — which the composite passes up without falling back.

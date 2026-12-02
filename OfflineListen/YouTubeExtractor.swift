@@ -780,7 +780,16 @@ final class YoutubeDLExtractor: MediaExtractor {
             let pick: Format?
             if mode == .video {
                 let withPicture = playlists.filter { !$0.isAudioOnly }
-                pick = quality.pick(from: withPicture, height: { $0.height ?? 0 }) ?? playlists.first
+                let cap = try await VideoQualityChooser.shared.cap(
+                    for: quality, url: url, title: info.title,
+                    renditions: withPicture
+                        .filter { PlayableVideoCodec.isPlayable(codec: $0.vcodec) || ($0.vcodec ?? "").isEmpty }
+                        .map {
+                            VideoRendition(id: $0.format_id, height: $0.height ?? 0,
+                                           codec: PlayableVideoCodec.name(for: $0.vcodec),
+                                           needsMerge: $0.isVideoOnly, bytes: $0.filesize)
+                        })
+                pick = VideoQuality.pick(from: withPicture, maxHeight: cap, height: { $0.height ?? 0 }) ?? playlists.first
             } else {
                 // A real audio rendition when the stream has one (Vimeo's HLS
                 // does); otherwise the smallest variant that carries sound —
@@ -803,6 +812,8 @@ final class YoutubeDLExtractor: MediaExtractor {
                                                         headers: format.http_headers,
                                                         mode: mode,
                                                         quality: quality,
+                                                        title: info.title.isEmpty ? url.absoluteString : info.title,
+                                                        source: url,
                                                         to: scratch,
                                                         category: category,
                                                         onProgress: onProgress)

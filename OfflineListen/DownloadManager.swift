@@ -1,6 +1,7 @@
 import Foundation
 #if os(iOS)
 import BackgroundTasks
+import UIKit
 #endif
 
 /// One item in the download queue. An `ObservableObject` so each row updates
@@ -76,6 +77,12 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// the job finishes, fails or is cancelled — so it only ever counts starts
     /// that went nowhere. See `DownloadManager.maxStartAttempts`.
     var startAttempts = 0
+    /// The answer this job's quality question got, once it has one — nil
+    /// until then, and always nil for a job that doesn't ask. Saved with the
+    /// job, so a download restarted by a relaunch (an interrupted 4K
+    /// conversion, say) carries on with what was chosen instead of asking
+    /// again or falling back to the standing preference.
+    var qualityChoice: VideoQualityChoice?
 
     init(url: String, mode: DownloadMode, isPlaylist: Bool = false,
          spotifyRef: SpotifyRef? = nil, folderID: UUID? = nil,
@@ -285,6 +292,25 @@ enum VideoQualityAnswer {
     case declined
 }
 
+/// What one download's quality question was answered with: a height cap, or
+/// nil for the best available.
+struct VideoQualityChoice: Codable, Equatable, Sendable {
+    let cap: Int?
+}
+
+/// The download a quality question belongs to, for the length of its
+/// extraction (`DownloadManager.run` sets it). One download resolves several
+/// times — YouTubeKit, yt-dlp's default extraction, each forced client, a
+/// mid-download refresh — and every pass comes through
+/// `VideoQualityChooser.cap`; the first with something to offer asks, and the
+/// rest take its answer from here.
+struct VideoQualityScope: Sendable {
+    let recall: @MainActor @Sendable () -> VideoQualityChoice?
+    let record: @MainActor @Sendable (VideoQualityChoice) -> Void
+
+    @TaskLocal static var current: VideoQualityScope?
+}
+
 /// A download paused on "which of these?" — the same shape as
 /// `PendingPlaylist`, and presented the same way.
 struct PendingVideoQuality: Identifiable {
@@ -319,12 +345,14 @@ struct PendingVideoQuality: Identifiable {
 /// Cancelled in the queue and can be started again from there. (It used to
 /// mean "best available", so a download you'd backed out of went ahead.)
 ///
-/// It asks **once per video**: the same download resolves more than once (the
-/// default extraction, then the forced-client recovery, then a mid-download
-/// URL refresh), and a second prompt for the same file would be a bug. The
-/// answer is memoized against the URL for ten minutes, which also means a
-/// "Download Again" straight after a failure doesn't re-ask. A *declined*
-/// question isn't memoized: Download Again after a cancel asks afresh.
+/// It asks **once per download, and every download that asks does**: the
+/// same download resolves more than once (YouTubeKit, the default
+/// extraction, the forced-client recovery, a mid-download URL refresh), and
+/// the answer is kept on the job (`VideoQualityScope`) so the later passes
+/// take it rather than asking again. Nothing is remembered between
+/// downloads: starting the same video again — Download Again, a second
+/// paste — asks again. (A ten-minute memo keyed by URL used to answer those
+/// silently, which read as the question not appearing at all.)
 @MainActor
 final class VideoQualityChooser: ObservableObject {
     static let shared = VideoQualityChooser()
@@ -338,9 +366,6 @@ final class VideoQualityChooser: ObservableObject {
     /// best available.
     static let preferredHeightKey = "preferredVideoHeight"
 
-    /// Long enough to cover one download's several resolutions, short enough
-    /// that coming back to a video later asks again.
-    private static let memoWindow: TimeInterval = 600
     /// A question on screen holds a pipeline slot, so it can't wait forever —
     /// but running out of time cancels the download rather than choosing for
     /// you, so it's long enough to switch to another app and come back.
@@ -349,8 +374,6 @@ final class VideoQualityChooser: ObservableObject {
     /// presented while the last is still animating away can be dropped, and a
     /// question nobody can see would just run out its clock.
     private static let handoverDelay: UInt64 = 500_000_000
-
-    private var memo: [String: (cap: Int?, at: Date)] = [:]
 
     private struct Asking {
         let question: PendingVideoQuality
@@ -384,9 +407,10 @@ final class VideoQualityChooser: ObservableObject {
         guard quality == .ask else { return quality.maxHeight }
         try Task.checkCancellation()
 
-        let key = url.absoluteString
-        if let hit = memo[key], Date().timeIntervalSince(hit.at) < Self.memoWindow {
-            return hit.cap
+        // Answered already, by an earlier pass of this same download.
+        let scope = VideoQualityScope.current
+        if let earlier = scope?.recall() {
+            return earlier.cap
         }
 
         // One row per height, tallest first — two encodings of 720p are one
@@ -404,22 +428,31 @@ final class VideoQualityChooser: ObservableObject {
             appLog(note, category: "Queue")
         }
 
-        guard options.count > 1 else {
-            // Nothing to choose between: don't stop a download to say so — and
-            // **don't remember this as an answer**. One download resolves
-            // several times and the early passes routinely see less than the
-            // later ones (a native extraction whose stream URLs didn't
-            // decipher, a client whose ladder SABR stripped down to one
-            // rendition). Memoizing "no choice" from one of those is what
-            // stops the pass that *does* have a ladder from ever asking.
-            if let only = options.first?.height {
-                appLog("Only one device-playable quality here (\(only)p) — downloading that, nothing to choose.",
-                       category: "Queue")
-            }
+        // Nothing here plays or converts: an empty question would only be
+        // closed. This pass fails on its own, and the next one — a different
+        // client with a fuller list — asks instead.
+        guard !options.isEmpty else {
+            appLog("Nothing in this list plays on this device — leaving the question to the next attempt.",
+                   category: "Queue")
             return nil
         }
 
-        appLog("Asking which quality to download: \(options.map(\.label).joined(separator: ", ")).",
+        // Why the list stops where it does, for the log: the question a
+        // missing 1440p/4K row raises is answered here or nowhere.
+        let tallest = options.first?.height ?? 0
+        let tallerWithheld = withheld.filter { $0.height > tallest }
+        let withheldSummary = Dictionary(grouping: tallerWithheld, by: \.codec)
+            .map { "\($0.key) up to \($0.value.map(\.height).max() ?? 0)p" }
+            .sorted()
+            .joined(separator: ", ")
+        if let conversionBlocked {
+            appLog("No conversions offered: \(conversionBlocked).", level: .warning, category: "Queue")
+        } else if !options.contains(where: \.converts) {
+            appLog("No conversions offered: this list has no SDR VP9 stream taller than \(tallest)p\(withheldSummary.isEmpty ? "" : " (above it: \(withheldSummary))").",
+                   level: tallerWithheld.isEmpty ? .debug : .info, category: "Queue")
+        }
+
+        appLog("Asking which quality to download: \(options.map { $0.converts ? "\($0.label) (converts)" : $0.label }.joined(separator: ", ")).",
                category: "Queue")
         let conversionNote = options.contains(where: \.converts) ? VideoConverter.pickerNote : nil
         switch await ask(title: title, options: options, note: note, conversionNote: conversionNote) {
@@ -427,7 +460,8 @@ final class VideoQualityChooser: ObservableObject {
             appLog("No quality chosen — cancelling the download.", level: .warning, category: "Queue")
             throw CancellationError()
         case .height(let chosen):
-            remember(chosen, for: key)
+            scope?.record(VideoQualityChoice(cap: chosen))
+            rememberPreference(chosen)
             appLog("Downloading at \(chosen.map { "\($0)p or below" } ?? "the best quality available").",
                    category: "Queue")
             return chosen
@@ -467,9 +501,19 @@ final class VideoQualityChooser: ObservableObject {
         }
     }
 
-    /// Puts the oldest waiting question on screen, if the screen is free.
+    /// Puts the oldest waiting question on screen, if the screen is free —
+    /// and, on iOS, if the app is on it. A download resumed in a background
+    /// window can reach its question with nobody there; it waits for the app
+    /// to come forward instead of running out its clock unseen and
+    /// cancelling.
     private func presentNext() {
         guard current == nil, !handingOver, !waiting.isEmpty else { return }
+        #if os(iOS)
+        guard UIApplication.shared.applicationState == .active else {
+            waitForForeground()
+            return
+        }
+        #endif
         let next = waiting.removeFirst()
         current = next
         pending = next.question
@@ -481,6 +525,27 @@ final class VideoQualityChooser: ObservableObject {
             self?.timeOut(id)
         }
     }
+
+    #if os(iOS)
+    private var foregroundObserver: NSObjectProtocol?
+
+    /// Presents the waiting question once the app becomes active.
+    private func waitForForeground() {
+        guard foregroundObserver == nil else { return }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let observer = self.foregroundObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    self.foregroundObserver = nil
+                }
+                self.presentNext()
+            }
+        }
+    }
+    #endif
 
     /// Resolves question `id`, on screen or waiting. A second answer to the
     /// same question finds nothing and does nothing.
@@ -500,9 +565,9 @@ final class VideoQualityChooser: ObservableObject {
         }
     }
 
-    private func remember(_ cap: Int?, for key: String) {
-        memo[key] = (cap, Date())
-        if memo.count > 32 { memo.removeAll() }
+    /// Keeps the answer as the standing preference for the downloads that
+    /// don't ask (playlists, albums).
+    private func rememberPreference(_ cap: Int?) {
         UserDefaults.standard.set(cap ?? 0, forKey: Self.preferredHeightKey)
     }
 
@@ -583,6 +648,11 @@ private struct DownloadRecord: Codable {
     /// Starts this job has had with no verdict (see `DownloadJob.startAttempts`).
     /// Optional so a file written by an older build still decodes.
     var startAttempts: Int?
+    /// Whether this video job asks which quality to take, and the answer once
+    /// it has one — so a resumed job neither skips its question nor asks one
+    /// it already answered. Optional for older files.
+    var asksQuality: Bool?
+    var qualityChoice: VideoQualityChoice?
 }
 
 /// What `downloads.json` actually holds: the rows above plus the tracklist
@@ -755,10 +825,13 @@ final class DownloadManager: ObservableObject {
                                   // fall back to showing its URL.
                                   queuedTitle: record.title,
                                   queuedArtist: record.artist,
-                                  // Never `.ask` on a resumed job: nobody is
-                                  // watching a queue that restarted itself.
-                                  quality: Self.quality(asking: false,
+                                  // A job that asked keeps asking: with its
+                                  // answer (below) it carries on as chosen,
+                                  // without one it asks when it comes up. One
+                                  // that never asked takes the preference.
+                                  quality: Self.quality(asking: record.asksQuality == true,
                                                         mode: DownloadMode(rawValue: record.modeRaw) ?? .audio))
+            job.qualityChoice = record.qualityChoice
             job.title = record.title
             job.artist = record.artist
             job.trackID = record.trackID
@@ -911,7 +984,9 @@ final class DownloadManager: ObservableObject {
                                   knownTitle: job.knownTitle,
                                   knownArtist: job.knownArtist,
                                   albumTitle: job.albumTitle,
-                                  startAttempts: job.startAttempts)
+                                  startAttempts: job.startAttempts,
+                                  asksQuality: job.quality == .ask,
+                                  qualityChoice: job.qualityChoice)
         }
         // The cap is on *history*: unfinished work is never dropped to make
         // room for a record of finished work.
@@ -941,15 +1016,12 @@ final class DownloadManager: ObservableObject {
     /// prose only queues the links. We accept *any* site (not just YouTube) and
     /// let yt-dlp decide — it supports Vimeo, SoundCloud and ~hundreds of
     /// others.
-    /// `asksQuality` is the Download tab's own paste: a **single** video link
-    /// typed or pasted by hand is the one case where stopping to ask which
-    /// resolution is welcome. A paste holding several links isn't (they'd
-    /// queue several prompts), and neither is anything arriving from the Share
-    /// Extension, a playlist, or a batch.
-    func enqueueLinks(from text: String, mode: DownloadMode, asksQuality: Bool = false) {
+    /// Every video link queued this way asks which resolution to take —
+    /// several links queue their questions one after another. A playlist link
+    /// expands into a batch, which takes the standing preference instead.
+    func enqueueLinks(from text: String, mode: DownloadMode) {
         let tokens = text.split(whereSeparator: { $0.isWhitespace })
-        let links = tokens.map(String.init).filter { Self.isDownloadableToken($0) }
-        let asks = asksQuality && mode == .video && links.count == 1
+        let asks = mode == .video
         var added = 0
         var skipped = 0
         for token in tokens {
@@ -1023,15 +1095,18 @@ final class DownloadManager: ObservableObject {
     /// jobs a playlist expands into); `replacesTrackID` marks a format
     /// conversion — the named track leaves the library once this lands.
     /// `asksQuality` puts the resolution question up once the extractor knows
-    /// what the source offers. Off by default, so every batch path — playlist
-    /// children, album tracks, Browse's bulk download, a format conversion —
-    /// keeps running unattended on the standing preference.
+    /// what the source offers. On by default: a single video queued from
+    /// anywhere — a paste, a search result, Convert to Video, Find
+    /// Alternative, a restart — is one somebody chose and is there to answer
+    /// for. The batch paths (playlist children, album tracks, Browse's bulk
+    /// download) go through `enqueueBatch`, which doesn't ask. Audio ignores
+    /// it.
     func enqueue(urlString: String, mode: DownloadMode, folderID: UUID? = nil,
                  artworkURL: String? = nil, replacesTrackID: UUID? = nil,
                  knownTitle: String? = nil, knownArtist: String? = nil,
                  albumTitle: String? = nil,
                  queuedTitle: String? = nil, queuedArtist: String? = nil,
-                 asksQuality: Bool = false) {
+                 asksQuality: Bool = true) {
         let job = makeJob(urlString: urlString, mode: mode, folderID: folderID,
                           artworkURL: artworkURL, replacesTrackID: replacesTrackID,
                           knownTitle: knownTitle, knownArtist: knownArtist,
@@ -1211,14 +1286,12 @@ final class DownloadManager: ObservableObject {
             enqueuePlaylist(urlString: url, mode: mode)
         } else {
             // A restart is one deliberate video at a time, so it asks which
-            // quality again — and the ten-minute memo means an immediate retry
-            // reuses the answer rather than re-asking.
+            // quality again.
             enqueue(urlString: url, mode: mode, folderID: folderID, artworkURL: artworkURL,
                     replacesTrackID: replacesTrackID,
                     knownTitle: knownTitle, knownArtist: knownArtist,
                     albumTitle: albumTitle,
-                    queuedTitle: queuedTitle, queuedArtist: queuedArtist,
-                    asksQuality: folderID == nil && replacesTrackID == nil)
+                    queuedTitle: queuedTitle, queuedArtist: queuedArtist)
         }
     }
 
@@ -1485,24 +1558,33 @@ final class DownloadManager: ObservableObject {
             let showNote: @Sendable (String?) -> Void = { note in
                 Task { @MainActor in job.progressNote = note }
             }
+            // One quality question per download, however many passes it takes.
+            let questionScope = VideoQualityScope(
+                recall: { job.qualityChoice },
+                record: { [weak self] choice in
+                    job.qualityChoice = choice
+                    self?.persistHistory()
+                })
             let extracted = try await VideoConverter.$statusNote.withValue(showNote) {
-                try await extractor.extractMedia(
-                    from: url,
-                    mode: job.mode,
-                    quality: job.quality,
-                    onDownloadStart: {
-                        Task { @MainActor in
-                            job.state = .downloading
-                            self.refreshAlbumProgress()
+                try await VideoQualityScope.$current.withValue(questionScope) {
+                    try await extractor.extractMedia(
+                        from: url,
+                        mode: job.mode,
+                        quality: job.quality,
+                        onDownloadStart: {
+                            Task { @MainActor in
+                                job.state = .downloading
+                                self.refreshAlbumProgress()
+                            }
+                        },
+                        onProgress: { fraction in
+                            Task { @MainActor in
+                                job.progress = fraction
+                                self.refreshAlbumProgress()
+                            }
                         }
-                    },
-                    onProgress: { fraction in
-                        Task { @MainActor in
-                            job.progress = fraction
-                            self.refreshAlbumProgress()
-                        }
-                    }
-                )
+                    )
+                }
             }
 
             job.state = .converting

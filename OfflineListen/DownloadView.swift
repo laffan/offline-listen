@@ -215,9 +215,9 @@ struct DownloadView: View {
         if isSearch {
             search(for: text)
         } else {
-            // A link pasted by hand is the one download worth stopping to ask
-            // about — see `VideoQualityChooser`.
-            downloads.enqueueLinks(from: urlText, mode: mode, asksQuality: true)
+            // Each video link asks which quality to take — see
+            // `VideoQualityChooser`.
+            downloads.enqueueLinks(from: urlText, mode: mode)
             urlText = ""
             urlFieldFocused = false
         }
@@ -639,7 +639,9 @@ struct VideoQualityPickerView: View {
                         .buttonStyle(.plain)
                     }
                 } header: {
-                    Text("\(pending.renditions.count) qualities available")
+                    Text(pending.renditions.count == 1
+                         ? "1 quality available"
+                         : "\(pending.renditions.count) qualities available")
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
                         if let note = pending.conversionNote {
