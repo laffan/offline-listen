@@ -63,6 +63,7 @@ struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var localSync: LocalSyncStore
     @EnvironmentObject private var everyNoiseUpdates: ENUpdateStore
+    @EnvironmentObject private var sharedList: SharedDownloadListStore
     @EnvironmentObject private var log: LogStore
 
     @State private var keyInput = ""
@@ -76,6 +77,7 @@ struct SettingsView: View {
     private enum FolderPurpose {
         case sync
         case everyNoiseData
+        case sharedList
     }
     @State private var folderPurpose: FolderPurpose = .sync
     @State private var showFolderPicker = false
@@ -162,6 +164,7 @@ struct SettingsView: View {
                 #endif
                 everyNoiseDataSection
                 localSyncSection
+                sharedListSection
                 #if !os(macOS)
                 engineSection
                 #endif
@@ -181,6 +184,7 @@ struct SettingsView: View {
                 switch folderPurpose {
                 case .sync: localSync.addRoot(url)
                 case .everyNoiseData: everyNoiseUpdates.chooseDataFolder(url)
+                case .sharedList: sharedList.choose(url)
                 }
             }
             .sheet(isPresented: $exportingUpdates) {
@@ -506,6 +510,49 @@ struct SettingsView: View {
         guard total > 0 else { return "Syncing…" }
         let done = min(localSync.syncedFileCount, total)
         return "Syncing \(done) of \(total) track\(total == 1 ? "" : "s")"
+    }
+
+    // MARK: - Shared Download List
+
+    /// Where the Safari extension's list is read from. A folder of its own,
+    /// like the Every Noise data folder: nothing in it joins the library, and
+    /// it can be the same folder as a sync folder or a different one.
+    private var sharedListSection: some View {
+        Section {
+            if let folder = sharedList.folderName {
+                LabeledContent("Folder") {
+                    HStack(spacing: 6) {
+                        if sharedList.folderUnreachable {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                        }
+                        Text(folder).foregroundStyle(.secondary)
+                    }
+                }
+                Button {
+                    folderPurpose = .sharedList
+                    showFolderPicker = true
+                } label: {
+                    Label("Choose Another Folder…", systemImage: "folder")
+                }
+                Button(role: .destructive) {
+                    sharedList.clear()
+                } label: {
+                    Label("Stop Using \(folder)", systemImage: "folder.badge.minus")
+                }
+            } else {
+                Button {
+                    folderPurpose = .sharedList
+                    showFolderPicker = true
+                } label: {
+                    Label("Choose Shared List Folder…", systemImage: "list.bullet.rectangle")
+                }
+            }
+        } header: {
+            Text("Shared Download List")
+        } footer: {
+            Text("Pick the folder the Offline Listen Safari extension saves its list to (in iCloud Drive or another cloud drive both devices can see). The Download tab then gets a **Download Shared List** button: it reads the newest copy of the list and queues everything on it that hasn't been downloaded yet — videos at the best quality on offer, without asking, 4K included where it has to be converted on this device. As each download finishes, fails or is cancelled, a status file in the same folder says so, and the extension shows it.")
+        }
     }
 
     // MARK: - Subtitles

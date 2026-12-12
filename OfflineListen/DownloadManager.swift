@@ -58,6 +58,12 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// the finished track or talk the AI organizer out of its go at it.
     let queuedTitle: String?
     let queuedArtist: String?
+    /// The **Shared Download List** item this job is downloading, when it
+    /// came from there (`enqueueShared`). Carried through a Spotify link's
+    /// resolution to the download it hands on to, through a restart, and
+    /// across a relaunch, so the list's status file can say what became of
+    /// the item (`SharedDownloadListStore`).
+    let sharedItemID: String?
 
     @Published var title: String
     /// A live sub-status shown in place of the state label while a long
@@ -68,7 +74,14 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// history still reads right if the track is later deleted. The live row
     /// prefers the library track's current artist while it exists.
     @Published var artist: String? = nil
-    @Published var state: State
+    @Published var state: State {
+        didSet { if state != oldValue { onStateChange?(self) } }
+    }
+    /// Told whenever `state` moves. Set only on shared-list jobs, by
+    /// `DownloadManager.watchShared`, which is how the list hears about
+    /// every way a job can end — finished, failed, cancelled from the queue,
+    /// parked at launch — without each of those places knowing about it.
+    var onStateChange: (@MainActor (DownloadJob) -> Void)?
     @Published var progress: Double = 0
     /// The library track produced by this job, once finished (for tap-to-play).
     @Published var trackID: UUID?
@@ -90,10 +103,12 @@ final class DownloadJob: ObservableObject, Identifiable {
          knownTitle: String? = nil, knownArtist: String? = nil,
          albumTitle: String? = nil,
          queuedTitle: String? = nil, queuedArtist: String? = nil,
-         quality: VideoQuality = .best) {
+         quality: VideoQuality = .best,
+         sharedItemID: String? = nil) {
         self.url = url
         self.mode = mode
         self.quality = quality
+        self.sharedItemID = sharedItemID
         self.isPlaylist = isPlaylist
         self.spotifyRef = spotifyRef
         self.folderID = folderID
@@ -109,10 +124,12 @@ final class DownloadJob: ObservableObject, Identifiable {
         // say. Anything the caller already knew goes up straight away instead —
         // the catalogue's own title first, then whatever the list it came from
         // was showing — and the extracted title replaces it when it lands.
-        if let spotifyRef {
-            self.title = DownloadJob.spotifyPlaceholder(for: spotifyRef)
-        } else if let named = self.knownTitle ?? self.queuedTitle {
+        // (A Spotify link from the shared list arrives with the name the
+        // web player was showing, which beats "Spotify track".)
+        if let named = self.knownTitle ?? self.queuedTitle {
             self.title = named
+        } else if let spotifyRef {
+            self.title = DownloadJob.spotifyPlaceholder(for: spotifyRef)
         } else {
             self.title = isPlaylist ? "Playlist" : url
         }
@@ -653,6 +670,10 @@ private struct DownloadRecord: Codable {
     /// it already answered. Optional for older files.
     var asksQuality: Bool?
     var qualityChoice: VideoQualityChoice?
+    /// The Shared Download List item the job is for (`DownloadJob.sharedItemID`),
+    /// so a download resumed after a relaunch still reports back to the list.
+    /// Optional for older files.
+    var sharedItemID: String?
 }
 
 /// What `downloads.json` actually holds: the rows above plus the tracklist
@@ -735,6 +756,9 @@ final class DownloadManager: ObservableObject {
     /// The Spotify credentials, when configured. Only the Spotify branch reads
     /// them; without it a pasted Spotify link fails pointing at Settings.
     private let spotifySettings: SpotifySettingsStore?
+    /// Where shared-list jobs report what became of their item. Set by the
+    /// app once both exist; the app owns the store.
+    weak var sharedList: SharedDownloadListStore?
 
     /// How many downloads may run at once. Every phase that touches the
     /// embedded Python interpreter is serialized app-wide through
@@ -815,6 +839,12 @@ final class DownloadManager: ObservableObject {
             let job = DownloadJob(url: record.url,
                                   mode: DownloadMode(rawValue: record.modeRaw) ?? .audio,
                                   isPlaylist: record.isPlaylist,
+                                  // A Spotify link still waiting to be resolved
+                                  // needs its reference back, or `run` would
+                                  // hand the open.spotify.com URL to the
+                                  // playlist resolver, which can't read it.
+                                  spotifyRef: record.stateRaw == "pending" && record.isPlaylist
+                                      ? SpotifyRef.parse(record.url) : nil,
                                   folderID: record.folderID,
                                   artworkURL: record.artworkURL,
                                   knownTitle: record.knownTitle,
@@ -830,7 +860,8 @@ final class DownloadManager: ObservableObject {
                                   // without one it asks when it comes up. One
                                   // that never asked takes the preference.
                                   quality: Self.quality(asking: record.asksQuality == true,
-                                                        mode: DownloadMode(rawValue: record.modeRaw) ?? .audio))
+                                                        mode: DownloadMode(rawValue: record.modeRaw) ?? .audio),
+                                  sharedItemID: record.sharedItemID)
             job.qualityChoice = record.qualityChoice
             job.title = record.title
             job.artist = record.artist
@@ -842,6 +873,9 @@ final class DownloadManager: ObservableObject {
             case "pending": job.state = .queued
             default: job.state = .finished
             }
+            // Watched from here on, not while its restored state was being
+            // set: that was reported in the session that reached it.
+            watchShared(job)
             return job
         }
         // A queue restored from disk comes back grouped, so the tally has to be
@@ -986,7 +1020,8 @@ final class DownloadManager: ObservableObject {
                                   albumTitle: job.albumTitle,
                                   startAttempts: job.startAttempts,
                                   asksQuality: job.quality == .ask,
-                                  qualityChoice: job.qualityChoice)
+                                  qualityChoice: job.qualityChoice,
+                                  sharedItemID: job.sharedItemID)
         }
         // The cap is on *history*: unfinished work is never dropped to make
         // room for a record of finished work.
@@ -1106,14 +1141,16 @@ final class DownloadManager: ObservableObject {
                  knownTitle: String? = nil, knownArtist: String? = nil,
                  albumTitle: String? = nil,
                  queuedTitle: String? = nil, queuedArtist: String? = nil,
-                 asksQuality: Bool = true) {
+                 asksQuality: Bool = true,
+                 sharedItemID: String? = nil) {
         let job = makeJob(urlString: urlString, mode: mode, folderID: folderID,
                           artworkURL: artworkURL, replacesTrackID: replacesTrackID,
                           knownTitle: knownTitle, knownArtist: knownArtist,
                           albumTitle: albumTitle,
                           queuedTitle: queuedTitle, queuedArtist: queuedArtist,
-                          asksQuality: asksQuality)
+                          asksQuality: asksQuality, sharedItemID: sharedItemID)
         jobs.insert(job, at: 0)
+        reportShared(job)
         if case .failed = job.state {
             appLog("Rejected invalid URL: \(job.url)", level: .error, category: "Queue")
             persistHistory()
@@ -1187,18 +1224,104 @@ final class DownloadManager: ObservableObject {
                          knownTitle: String?, knownArtist: String?,
                          albumTitle: String? = nil,
                          queuedTitle: String? = nil, queuedArtist: String? = nil,
-                         asksQuality: Bool) -> DownloadJob {
+                         asksQuality: Bool, sharedItemID: String? = nil) -> DownloadJob {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         let job = DownloadJob(url: trimmed, mode: mode, folderID: folderID,
                               artworkURL: artworkURL, replacesTrackID: replacesTrackID,
                               knownTitle: knownTitle, knownArtist: knownArtist,
                               albumTitle: albumTitle,
                               queuedTitle: queuedTitle, queuedArtist: queuedArtist,
-                              quality: Self.quality(asking: asksQuality, mode: mode))
+                              quality: Self.quality(asking: asksQuality, mode: mode),
+                              sharedItemID: sharedItemID)
+        // A shared-list video is never asked about: it takes what the
+        // picker's Best Available would (see `sharedListQuality`).
+        if sharedItemID != nil, mode == .video, job.quality == .ask {
+            job.qualityChoice = Self.sharedListQuality
+        }
         if URL(string: trimmed) == nil || !trimmed.lowercased().hasPrefix("http") {
             job.state = .failed(ExtractorError.invalidURL.localizedDescription)
         }
+        watchShared(job)
         return job
+    }
+
+    // MARK: - Shared Download List
+
+    /// The quality a shared-list video downloads at: the tallest the source
+    /// offers, conversions included — exactly what the picker's **Best
+    /// Available** answers, given as the job's answer before it is asked, so
+    /// the question never goes up. The job is an `.ask` job underneath, since
+    /// only those are offered YouTube's 1440p/4K as VP9 → HEVC conversions
+    /// (`VideoQuality.allowsConversion`); a standing `.best` would stop at
+    /// 1080p. Unlike a picker answer it isn't remembered as the preference
+    /// for later batches.
+    static let sharedListQuality = VideoQualityChoice(cap: nil)
+
+    /// Queues the Shared Download List's items as one change to the queue
+    /// (see `enqueueBatch` for why that matters). Each job carries its item's
+    /// id, so what becomes of it reaches the list's status file. A Spotify
+    /// link resolves to a YouTube match first, as a pasted one does; anything
+    /// else is downloaded as a single item — the extension only adds single
+    /// tracks and videos, and a `watch?v=…&list=…` link is the video, not the
+    /// playlist around it.
+    func enqueueShared(_ items: [SharedListItem]) {
+        guard !items.isEmpty else { return }
+        let built: [DownloadJob] = items.map { item in
+            let url = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ref = SpotifyRef.parse(url) {
+                let job = DownloadJob(url: url, mode: item.downloadMode, isPlaylist: true,
+                                      spotifyRef: ref,
+                                      queuedTitle: item.title, queuedArtist: item.artist,
+                                      sharedItemID: item.id)
+                watchShared(job)
+                return job
+            }
+            return makeJob(urlString: url, mode: item.downloadMode, folderID: nil,
+                           artworkURL: nil, knownTitle: nil, knownArtist: nil,
+                           queuedTitle: item.title, queuedArtist: item.artist,
+                           asksQuality: item.downloadMode == .video, sharedItemID: item.id)
+        }
+        jobs.insert(contentsOf: built.reversed(), at: 0)
+        built.forEach(reportShared)
+        let rejected = built.filter { if case .failed = $0.state { return true } else { return false } }.count
+        if rejected > 0 {
+            appLog("Rejected \(rejected) invalid URL(s) from the shared list.", level: .error, category: "Queue")
+        }
+        appLog("Queued \(built.count - rejected) download(s) from the shared list.", category: "Queue")
+        persistHistory()
+        processNext()
+    }
+
+    /// Whether a shared-list item already has a job waiting or running —
+    /// pressing **Download Shared List** twice doesn't queue it twice.
+    func hasUnfinishedJob(forSharedItem itemID: String) -> Bool {
+        jobs.contains { $0.sharedItemID == itemID && ($0.state == .queued || $0.state.isActive) }
+    }
+
+    /// Has a shared-list job tell the list whenever its state moves.
+    private func watchShared(_ job: DownloadJob) {
+        guard job.sharedItemID != nil else { return }
+        job.onStateChange = { [weak self] job in self?.reportShared(job) }
+    }
+
+    /// Passes a shared-list job's state on to the list.
+    private func reportShared(_ job: DownloadJob) {
+        guard let itemID = job.sharedItemID, let sharedList else { return }
+        switch job.state {
+        case .queued:
+            sharedList.record(itemID, state: .queued)
+        case .extracting, .downloading, .converting:
+            sharedList.record(itemID, state: .downloading)
+        case .finished:
+            // A Spotify link's own job only finds the video; the download it
+            // hands the item on to is the one that finishes it.
+            guard !job.isPlaylist else { return }
+            sharedList.record(itemID, state: .downloaded, title: job.title, artist: job.artist)
+        case .failed(let message):
+            sharedList.record(itemID, state: .failed, message: message)
+        case .cancelled:
+            sharedList.record(itemID, state: .cancelled)
+        }
     }
 
     /// Adds a playlist URL to the queue. The job's yt-dlp resolution is
@@ -1218,12 +1341,16 @@ final class DownloadManager: ObservableObject {
     /// YouTube video; a single track then enqueues one ordinary download, while
     /// an album/playlist/artist goes through the same selection popup and
     /// folder flow a YouTube playlist does.
-    func enqueueSpotify(ref: SpotifyRef, urlString: String, mode: DownloadMode) {
+    func enqueueSpotify(ref: SpotifyRef, urlString: String, mode: DownloadMode,
+                        sharedItemID: String? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         // Collections get the playlist row treatment; a single track expands
         // into exactly one download but is still a resolver job, not a file.
-        let job = DownloadJob(url: trimmed, mode: mode, isPlaylist: true, spotifyRef: ref)
+        let job = DownloadJob(url: trimmed, mode: mode, isPlaylist: true, spotifyRef: ref,
+                              sharedItemID: sharedItemID)
+        watchShared(job)
         jobs.insert(job, at: 0)
+        reportShared(job)
         appLog("Queued Spotify reference: \(trimmed)", category: "Queue")
         processNext()
     }
@@ -1248,6 +1375,11 @@ final class DownloadManager: ObservableObject {
 
     /// Removes a job from the queue list (cancelling it first if it's running).
     func remove(_ job: DownloadJob) {
+        // A shared-list item taken out of the queue before it ran would
+        // otherwise read "queued" on the list for good.
+        if job.sharedItemID != nil, job.state == .queued, activeTasks[job.id] == nil {
+            job.state = .cancelled
+        }
         activeTasks[job.id]?.cancel()
         jobs.removeAll { $0.id == job.id }
         persistHistory()
@@ -1276,22 +1408,26 @@ final class DownloadManager: ObservableObject {
         let queuedTitle = job.queuedTitle
         let queuedArtist = job.queuedArtist
         let albumTitle = job.albumTitle
+        // A shared-list item stays one, so the list hears how the retry went.
+        let sharedItemID = job.sharedItemID
         remove(job)
         appLog("Restarting: \(url)", category: "Queue")
         // Re-read the reference from the URL rather than trusting the job's:
         // a row restored from history carries no live `spotifyRef`.
         if let ref = SpotifyRef.parse(url) {
-            enqueueSpotify(ref: ref, urlString: url, mode: mode)
+            enqueueSpotify(ref: ref, urlString: url, mode: mode, sharedItemID: sharedItemID)
         } else if wasPlaylist {
             enqueuePlaylist(urlString: url, mode: mode)
         } else {
             // A restart is one deliberate video at a time, so it asks which
-            // quality again.
+            // quality again — except a shared-list video, which always takes
+            // the best (`sharedListQuality`).
             enqueue(urlString: url, mode: mode, folderID: folderID, artworkURL: artworkURL,
                     replacesTrackID: replacesTrackID,
                     knownTitle: knownTitle, knownArtist: knownArtist,
                     albumTitle: albumTitle,
-                    queuedTitle: queuedTitle, queuedArtist: queuedArtist)
+                    queuedTitle: queuedTitle, queuedArtist: queuedArtist,
+                    sharedItemID: sharedItemID)
         }
     }
 
@@ -1805,6 +1941,10 @@ final class DownloadManager: ObservableObject {
         do {
             let (kind, id) = try await ref.resolved()
             appLog("Resolving Spotify \(kind.rawValue) \(id)…", category: "Queue")
+            // The shared list is single tracks only (`SharedListError`).
+            if job.sharedItemID != nil, kind != .track {
+                throw SharedListError.notASingleTrack
+            }
 
             if kind == .track {
                 let track = try await client.track(id: id)
@@ -1818,7 +1958,8 @@ final class DownloadManager: ObservableObject {
                 job.state = .finished
                 appLog("Spotify track \"\(track.displayTitle)\" → \(url)", level: .success, category: "Queue")
                 persistHistory()
-                enqueue(urlString: url, mode: job.mode, artworkURL: track.albumImageURL)
+                enqueue(urlString: url, mode: job.mode, artworkURL: track.albumImageURL,
+                        sharedItemID: job.sharedItemID)
                 return
             }
 

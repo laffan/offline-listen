@@ -4,6 +4,7 @@ struct DownloadView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var playback: PlaybackManager
+    @EnvironmentObject private var sharedList: SharedDownloadListStore
 
     /// Opens the Player after starting playback.
     let onPlay: () -> Void
@@ -104,11 +105,44 @@ struct DownloadView: View {
         } message: {
             Text("Nothing came back for “\(failedQuery ?? "")”. Check the connection or try different words.")
         }
+        // What Download Shared List came to — except a plain success, which
+        // the queue filling up already says.
+        .alert(sharedListAlert?.title ?? "",
+               isPresented: Binding(get: { sharedListAlert != nil },
+                                    set: { if !$0 { sharedList.lastOutcome = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sharedListAlert?.message ?? "")
+        }
     }
 
-    /// Clear, on the right.
+    /// The shared list's last outcome when it's worth an alert.
+    private var sharedListAlert: SharedListOutcome? {
+        guard let outcome = sharedList.lastOutcome else { return nil }
+        if case .queued = outcome { return nil }
+        return outcome
+    }
+
+    /// **Download Shared List** on the left when a shared list folder is set
+    /// up in Settings; Clear on the right.
     private var queueActions: some View {
         HStack {
+            if sharedList.isConfigured {
+                Button {
+                    urlFieldFocused = false
+                    sharedList.downloadList(using: downloads)
+                } label: {
+                    HStack(spacing: 6) {
+                        if sharedList.isFetching {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "list.bullet.rectangle")
+                        }
+                        Text("Download Shared List")
+                    }
+                }
+                .disabled(sharedList.isFetching)
+            }
             Spacer()
             Button("Clear") { downloads.clearFinished() }
                 .disabled(downloads.jobs.isEmpty)

@@ -69,6 +69,7 @@
 		1B0000000000000000004E04 /* EveryNoiseData in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000004E04 /* EveryNoiseData */; };
 		1B0000000000000000004E05 /* DiscographyBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000004E05 /* DiscographyBrowserView.swift */; };
 		1B0000000000000000004E06 /* EveryNoiseUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000004E06 /* EveryNoiseUpdates.swift */; };
+		1B0000000000000000008A01 /* SharedDownloadList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000008A01 /* SharedDownloadList.swift */; };
 		3B00000000000000000000A1 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A1 /* ShareViewController.swift */; };
 		3B00000000000000000000A2 /* SharedInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A5 /* SharedInbox.swift */; };
 		3B00000000000000000000A3 /* SharedInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A5 /* SharedInbox.swift */; };
@@ -215,6 +216,7 @@
 		1A0000000000000000004E04 /* EveryNoiseData */ = {isa = PBXFileReference; lastKnownFileType = folder; path = EveryNoiseData; sourceTree = "<group>"; };
 		1A0000000000000000004E05 /* DiscographyBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscographyBrowserView.swift; sourceTree = "<group>"; };
 		1A0000000000000000004E06 /* EveryNoiseUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EveryNoiseUpdates.swift; sourceTree = "<group>"; };
+		1A0000000000000000008A01 /* SharedDownloadList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedDownloadList.swift; sourceTree = "<group>"; };
 		3A00000000000000000000A1 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		3A00000000000000000000A2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		3A00000000000000000000A3 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
@@ -303,6 +305,7 @@
 				1A00000000000000000000A2 /* Models.swift */,
 				1A00000000000000000000A3 /* LibraryStore.swift */,
 				1A00000000000000000000BE /* LocalSync.swift */,
+				1A0000000000000000008A01 /* SharedDownloadList.swift */,
 				1A00000000000000000000A4 /* DownloadManager.swift */,
 				1A00000000000000000000A5 /* YouTubeExtractor.swift */,
 				1A00000000000000000000A7 /* PlaybackManager.swift */,
@@ -647,6 +650,7 @@
 				1B00000000000000000000BA /* LibraryView.swift in Sources */,
 				1B00000000000000000000C8 /* FolderView.swift in Sources */,
 				1B00000000000000000000D0 /* LocalSync.swift in Sources */,
+				1B0000000000000000008A01 /* SharedDownloadList.swift in Sources */,
 				1B00000000000000000000D2 /* MixtapeViews.swift in Sources */,
 				1B0000000000000000007A01 /* AlbumViews.swift in Sources */,
 				1B00000000000000000000C9 /* ChapterFetcher.swift in Sources */,

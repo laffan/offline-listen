@@ -16,6 +16,9 @@ struct OfflineListenApp: App {
     /// (which exports it) see the same store — a browser-local one would be
     /// invisible to Settings.
     @StateObject private var everyNoiseUpdates: ENUpdateStore
+    /// The Shared Download List: Settings chooses its folder, the Download
+    /// tab reads it, and the queue reports back to it.
+    @StateObject private var sharedList: SharedDownloadListStore
     /// Where a tapped home-screen widget row is parked until the screen that
     /// can act on it is up.
     @StateObject private var router = AppRouter()
@@ -38,6 +41,9 @@ struct OfflineListenApp: App {
                                         aiOrganizer: aiOrganizer,
                                         spotifySettings: spotifySettings)
         _downloads = StateObject(wrappedValue: downloads)
+        let sharedList = SharedDownloadListStore()
+        downloads.sharedList = sharedList
+        _sharedList = StateObject(wrappedValue: sharedList)
         _everyNoiseUpdates = StateObject(wrappedValue: ENUpdateStore())
         let playback = PlaybackManager(library: library)
         _playback = StateObject(wrappedValue: playback)
@@ -98,6 +104,7 @@ struct OfflineListenApp: App {
                 .environmentObject(spotifySettings)
                 .environmentObject(localSync)
                 .environmentObject(everyNoiseUpdates)
+                .environmentObject(sharedList)
                 .environmentObject(router)
                 // Shared rather than owned here: the extractors reach it as a
                 // singleton (they have no view context), and this is what puts
