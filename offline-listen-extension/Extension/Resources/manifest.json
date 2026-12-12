@@ -1,0 +1,44 @@
+{
+    "manifest_version": 3,
+    "name": "Offline Listen",
+    "description": "Keeps a list of what you play on the Spotify web player and YouTube, and adds tracks to Offline Listen's Shared Download List.",
+    "version": "1.0",
+    "icons": {
+        "48": "images/icon-48.png",
+        "64": "images/icon-64.png",
+        "96": "images/icon-96.png",
+        "128": "images/icon-128.png",
+        "256": "images/icon-256.png",
+        "512": "images/icon-512.png"
+    },
+    "background": {
+        "scripts": [ "background.js" ],
+        "type": "module"
+    },
+    "content_scripts": [
+        {
+            "js": [ "content-spotify.js" ],
+            "matches": [ "https://open.spotify.com/*" ],
+            "run_at": "document_idle"
+        },
+        {
+            "js": [ "content-youtube.js" ],
+            "matches": [
+                "https://www.youtube.com/*",
+                "https://m.youtube.com/*",
+                "https://music.youtube.com/*"
+            ],
+            "run_at": "document_idle"
+        }
+    ],
+    "action": {
+        "default_popup": "popup.html",
+        "default_icon": {
+            "16": "images/toolbar-icon-16.png",
+            "19": "images/toolbar-icon-19.png",
+            "32": "images/toolbar-icon-32.png",
+            "38": "images/toolbar-icon-38.png"
+        }
+    },
+    "permissions": [ "storage", "nativeMessaging" ]
+}

@@ -33,6 +33,12 @@ picks up again if you switch away); on the Mac it needs Homebrew's ffmpeg
 been measured yet.
 Playlists and albums land in a folder of their own, and the queue keeps going
 in the background and across relaunches.
+**Download Shared List** (above the queue, once Settings has a Shared Download
+List folder) reads the newest copy of the list the Safari extension keeps and
+queues everything on it that isn't downloaded or already queued. Videos from
+the list take the best quality on offer without asking, 1440p/4K conversions
+included. As each item is queued, starts, finishes, fails or is cancelled, the
+app writes that to a status file beside the list, and the extension shows it.
 
 **Library** — your downloads, as Folders (a list, or a grid of album covers),
 Random (fifty songs, dealt fresh each visit) and All, with search. A separate
@@ -52,7 +58,8 @@ the artwork to pin, copy to a mixtape or trim. Videos go full screen and show
 captions where available.
 
 **Settings** — AI tidying of titles (Anthropic API key), Spotify credentials,
-subtitle style, the lock screen player, local folder sync, and the log.
+subtitle style, the lock screen player, local folder sync, the Shared Download
+List folder, and the log.
 
 ## Also
 
@@ -66,9 +73,16 @@ subtitle style, the lock screen player, local folder sync, and the log.
 - **Local sync** — mirror part of the library with a folder in Files or a
   cloud drive, albums and mixtapes included.
 - **Mac app** — the same app, with yt-dlp built in.
+- **Safari extension** (Mac, [offline-listen-extension/](offline-listen-extension/README.md))
+  — keeps a history of what you play on the Spotify web player and YouTube,
+  with a **+** beside each to put it on the **Shared Download List** (YouTube
+  asks audio or video). The list is a file in a cloud folder you choose; the
+  app downloads it with Download Shared List and reports back, so the
+  extension can show what has and hasn't come down.
 
 ## Building
 
 Open `OfflineListen.xcodeproj` in Xcode, set your signing team and App Group,
-and run. Details, architecture and implementation notes are in
+and run. The Safari extension is a separate project,
+`offline-listen-extension/OfflineListenSafari.xcodeproj`. Details, architecture and implementation notes are in
 [README-TECHNICAL.md](README-TECHNICAL.md).

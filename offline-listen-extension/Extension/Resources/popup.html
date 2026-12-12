@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Offline Listen</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+</head>
+<body>
+    <header>
+        <h1>Offline Listen</h1>
+        <div id="folder" class="folder">Reading the shared list…</div>
+    </header>
+    <nav class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="listened" class="active">Listened</button>
+        <button type="button" role="tab" data-tab="list">Shared List <span id="list-count" class="count"></span></button>
+    </nav>
+    <main>
+        <section id="listened" role="tabpanel"></section>
+        <section id="list" role="tabpanel" hidden></section>
+    </main>
+    <footer id="footer"></footer>
+</body>
+</html>

@@ -22,7 +22,7 @@ import Foundation
 /// vanish. With a writer per file there is nothing to conflict over: each
 /// side rewrites only what it owns, from its own record of it.
 ///
-/// The formats are mirrored by `SafariWebExtensionHandler.swift` in the
+/// The formats are mirrored by `Extension/SharedListFile.swift` in the
 /// extension project; change them together.
 enum SharedListFiles {
     static let list = "offline-listen-shared-list.json"

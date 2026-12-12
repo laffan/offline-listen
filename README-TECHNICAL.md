@@ -35,6 +35,11 @@ the long-form reasoning; this is the map.
 | ShareExtension | `ShareExtension/` | Stashes a shared URL in the App Group and opens `offlinelisten://import`. |
 | OfflineListenWatch | `OfflineListenWatch/` | Offline audio player + remote for the phone. |
 
+The **Safari extension** (`offline-listen-extension/`) is a separate project,
+`OfflineListenSafari.xcodeproj` (macOS 13: a SwiftUI containing app plus the
+web extension's app extension). It shares no Swift with this project, only the
+two JSON files of the Shared Download List; its own README covers it.
+
 Shared wire-format files compiled into more than one target so the two sides
 can't drift: `WatchManifest.swift` (phone + watch), `WidgetShared.swift` and
 `LockScreenPlayerShared.swift` (app + widget), `SharedInbox.swift` (app +
@@ -119,7 +124,7 @@ through to draining `SharedInbox`.
 | Library UI | `LibraryView.swift` (library screen, shared track-row menus, Find Alternative), `FolderView.swift` (folder detail, Random, Recent), `VideoLibraryView.swift`, `WatchFolderView.swift` (`WatchFolderView`, `WatchLibraryView`), `AlbumViews.swift`, `MixtapeViews.swift` |
 | Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
 | Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
-| Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks), `DownloadView.swift` |
+| Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks, `enqueueShared`), `DownloadView.swift`, `SharedDownloadList.swift` (the shared list's file formats, `SharedDownloadListStore`) |
 | Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
 | Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
 | Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
@@ -142,6 +147,7 @@ All app data is local; the iOS app uses `Documents/` (`AppPaths`).
 | `everynoise-history.json` | Browser visit log (200). |
 | `spotify-catalogue.json` | Spotify metadata cache — kept indefinitely. |
 | `sync-roots.json`, `sync-manifest.json`, `sync-pending.json`, `Synced/<root>/` | Local sync roots, import stamps, export journal, replica copies. |
+| `shared-list-status.json` | The app's own copy of every Shared Download List status it has reported (the folder may be unreachable when a job changes). The folder's bookmark is `UserDefaults` `sharedListFolderBookmark`. |
 | `Artwork/`, `FolderArtwork/`, `MixtapeCovers/`, `Subtitles/` | Per-track/folder art, mixtape covers, `.vtt` captions. |
 | `EveryNoiseUpdates/` | Harvested dataset additions (JSONL). |
 | `diagnostics.log`, `diagnostics-previous.log` | Synchronous mirror of the Log, rolled at launch. |
@@ -291,6 +297,74 @@ Post-download extras are best-effort and never fail a job: `ArtworkFetcher`
 page `captionTracks` first, yt-dlp second; only if the module is already
 present), `AIOrganizer` (skipped when the catalogue already named the track).
 
+## Shared Download List
+
+The Safari extension and the app meet in a folder the user picks on both sides
+(iCloud Drive or another cloud drive). Two files, **one writer each**, because
+a cloud drive settles a file edited on two machines by keeping one side's copy
+(iCloud) or both as a conflicted copy (Dropbox):
+
+- `offline-listen-shared-list.json` — written only by the extension:
+  `{ format: "offline-listen.shared-list", version: 1, updatedAt, items: [{ id, url, mode, source?, title?, artist?, addedAt? }] }`.
+  `id` is a UUID; `url` is normalised by the extension (`open.spotify.com/track/<id>`,
+  `www.youtube.com/watch?v=<id>`); `mode` is `audio` or `video`.
+- `offline-listen-shared-status.json` — written only by the app:
+  `{ format: "offline-listen.shared-status", version: 1, updatedAt, items: { <id>: { state, updatedAt, message?, title?, artist?, downloadedAt? } } }`,
+  `state` ∈ `queued`, `downloading`, `downloaded`, `failed`, `cancelled`.
+
+App side (`SharedDownloadList.swift`, `SharedDownloadListStore`, an
+environment object created in `OfflineListenApp` and held weakly by
+`DownloadManager.sharedList`):
+
+- The folder is a security-scoped bookmark, chosen in Settings ▸ Shared
+  Download List with the same `fileImporter` as Local Sync
+  (`FolderPurpose.sharedList`). `startAccessingSecurityScopedResource`
+  returning false isn't treated as fatal (the unsandboxed Mac app gets false).
+- **Download Shared List** (`downloadList(using:)`) reads both files off the
+  main actor: `startDownloadingUbiquitousItem`, then up to 10 s (20 × 0.5 s)
+  waiting for `ubiquitousItemDownloadingStatus == .current`, then a coordinated
+  read — so it gets the newest version iCloud has, not a stale local copy.
+  Remote statuses are merged into the local ones (another device may have done
+  the work), then every item not `downloaded` and without an unfinished job
+  (`hasUnfinishedJob(forSharedItem:)`) goes to `enqueueShared`. The result is a
+  `SharedListOutcome`; everything but a plain "queued" is shown as an alert.
+- `enqueueShared`: a Spotify link becomes a resolver job (`isPlaylist`,
+  `spotifyRef`, the list's title/artist as `queuedTitle`/`queuedArtist`), which
+  must resolve to **one track** (`SharedListError.notASingleTrack` otherwise —
+  the extension only adds track links); its child carries the same
+  `sharedItemID`. Anything else goes through `makeJob`, with
+  `asksQuality: true` for video so the job is an `.ask` job (conversions are
+  only offered to those) and `qualityChoice` pre-set to
+  `DownloadManager.sharedListQuality` (`VideoQualityChoice(cap: nil)`: the
+  best rendition, conversions included) so nothing is asked.
+- **Reporting**: `DownloadJob.sharedItemID` (saved in `downloads.json`, so a
+  resumed job still reports) and `onStateChange`, fired from `state`'s
+  `didSet`. `watchShared` hooks it to `reportShared`: queued → `queued`;
+  extracting/downloading/converting → `downloading`; finished → `downloaded`
+  (not for the Spotify resolver row, whose child reports); failed (with the
+  error) and cancelled as themselves. Removing a still-queued shared job
+  records `cancelled`.
+- `record` keeps `downloaded` sticky (a later cancel/fail of a duplicate
+  doesn't undo it), saves the local copy, and writes the status file after a
+  2 s debounce (immediately after Download Shared List). The write reads the
+  remote file, merges (`downloaded` wins, otherwise the newer `updatedAt`),
+  and writes with `NSFileCoordinator`, pretty-printed with sorted keys.
+- Also fixed in passing: a relaunch-resumed Spotify resolver job
+  (`stateRaw == "pending"`, `isPlaylist`) gets its `spotifyRef` back from the
+  URL in `loadHistory`; before, `run` handed the open.spotify.com URL to the
+  playlist resolver, which can't read it.
+
+Extension side, in brief (details in its README): content scripts record a
+track after ~5 s of playback (ads and paused players excluded) into
+`storage.local`; the popup's **+** goes background script →
+`browser.runtime.sendNativeMessage` → `SafariWebExtensionHandler`, which reads
+and writes the list with coordinated I/O. The extension's app extension can't
+use the containing app's app-scoped bookmark, so the app stores the folder's
+**path** in an App Group (`$(TeamIdentifierPrefix)com.offlinelisten.safari`)
+and the extension carries sandbox read-write exceptions for
+`~/Library/Mobile Documents/` and `~/Library/CloudStorage/` — which limits the
+folder to those two places.
+
 ## Playback
 
 - `PlaybackManager.play(_:in:restrictToCategory:)`: aggregated lists keep
@@ -429,3 +503,10 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
   before).
 - YouTube gating changes frequently: client order, PO tokens and the JS
   solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.
+- Shared Download List: not yet built with the Apple SDKs. The store's file
+  logic was compiled and exercised on Linux against stubbed Apple APIs; the
+  `DownloadManager` hooks, the Download button and the Settings section were
+  checked only by reading. Unverified on a device: iCloud's
+  `startDownloadingUbiquitousItem` wait from a sandboxed iOS app, and how long a
+  status change takes to reach the Mac. A shared 4K video still converts on
+  the device, so the app has to stay open for it like any other conversion.
