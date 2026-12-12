@@ -2,7 +2,9 @@ import SwiftUI
 
 /// The in-app Every Noise at Once browser — the whole of the Search tab: the
 /// site's genre map, faithfully — **Map**, **List**, **Scan** and **History**
-/// modes plus a **Find** field, at both levels. Tapping a genre reveals its
+/// modes plus a **Find** field, at both levels. On iOS the top level also
+/// leads with a globe: a web browser (`WebBrowserView`) for Spotify and
+/// YouTube. Tapping a genre reveals its
 /// constituent artists positioned in rough relation to one another; tapping an
 /// artist plays their 30-second top-track preview and, with Spotify
 /// credentials saved, offers a **+** that opens their live discography.
@@ -22,6 +24,14 @@ struct EveryNoiseView: View {
     @StateObject private var player = ENPreviewPlayer()
 
     @State private var mode: ENBrowseMode = .map
+    #if os(iOS)
+    /// The built-in browser's page, kept for the life of the tab so leaving
+    /// for the map doesn't reload it or stop what it's playing.
+    @StateObject private var webModel = WebBrowserModel()
+    /// Set the first time the globe is chosen; the browser stays mounted
+    /// (hidden) from then on.
+    @State private var browserOpened = false
+    #endif
     @State private var query = ""
     /// What the root Find field searches: Spotify's live catalogue, **every
     /// artist in the dataset** via the flat global index (`ENArtistIndex`), or
@@ -236,7 +246,17 @@ struct EveryNoiseView: View {
             ENModeBar(mode: $mode, query: $query, sort: $listSort,
                       findMode: $findMode, findModes: findModes)
             ZStack(alignment: .top) {
+                #if os(iOS)
+                if browserOpened {
+                    WebBrowserView(model: webModel, previewPlayer: player)
+                        .opacity(mode == .web ? 1 : 0)
+                        .allowsHitTesting(mode == .web)
+                        .accessibilityHidden(mode != .web)
+                }
+                #endif
                 switch mode {
+                case .web:
+                    EmptyView()
                 case .map, .scan:
                     genreMap
                 case .list:
@@ -251,7 +271,7 @@ struct EveryNoiseView: View {
                         open(entry)
                     }
                 }
-                findOverlay
+                if mode != .web { findOverlay }
             }
         }
         .everyNoiseBottomBar(height: $bottomBarHeight) {
@@ -268,6 +288,9 @@ struct EveryNoiseView: View {
         }
         .onChange(of: mode) { newMode in
             if newMode != .scan { player.stop() }
+            #if os(iOS)
+            if newMode == .web { browserOpened = true }
+            #endif
         }
         // No credentials — at launch, or withdrawn while the Spotify target was
         // selected: fall back rather than leaving a field that can only fail
@@ -482,15 +505,29 @@ struct EveryNoiseView: View {
 // MARK: - Modes, find bar, list
 
 enum ENBrowseMode: String, CaseIterable, Identifiable {
+    /// The built-in browser (`WebBrowserView`, iOS only) — shown as a globe,
+    /// ahead of the map, at the top level only.
+    case web
     case map, list, scan, history
     var id: String { rawValue }
     var displayName: String {
         switch self {
+        case .web: return "Browser"
         case .map: return "Map"
         case .list: return "List"
         case .scan: return "Scan"
         case .history: return "History"
         }
+    }
+
+    /// The top level's modes. The Mac has Safari and the extension instead
+    /// of a browser of its own.
+    static var rootModes: [ENBrowseMode] {
+        #if os(iOS)
+        return allCases
+        #else
+        return [.map, .list, .scan, .history]
+        #endif
     }
 }
 
@@ -569,59 +606,70 @@ struct ENModeBar: View {
     /// credentials — a target that can only fail isn't worth a button.
     var findModes: [ENFindMode] = ENFindMode.allCases
     /// Which modes this level offers.
-    var modes: [ENBrowseMode] = ENBrowseMode.allCases
+    var modes: [ENBrowseMode] = ENBrowseMode.rootModes
 
     var body: some View {
         VStack(spacing: 8) {
             Picker("Mode", selection: $mode) {
                 ForEach(modes) { m in
-                    Text(m.displayName).tag(m)
+                    Group {
+                        if m == .web {
+                            Image(systemName: "globe")
+                                .accessibilityLabel(m.displayName)
+                        } else {
+                            Text(m.displayName)
+                        }
+                    }
+                    .tag(m)
                 }
             }
             .pickerStyle(.segmented)
 
-            HStack(spacing: 8) {
-                HStack {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField(findMode?.wrappedValue.placeholder ?? "Find", text: $query)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(8)
-                .background(Color.appSecondaryBackground, in: RoundedRectangle(cornerRadius: 10))
-
-                if let findMode {
-                    findModeToggle(findMode)
-                }
-
-                if mode == .list, let sort {
-                    Menu {
-                        Picker("Sort", selection: sort) {
-                            ForEach(ENListSort.allCases) { s in
-                                Text(s.displayName).tag(s)
+            // The browser brings its own address bar in place of Find.
+            if mode != .web {
+                HStack(spacing: 8) {
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField(findMode?.wrappedValue.placeholder ?? "Find", text: $query)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                            .padding(9)
-                            .background(Color.appSecondaryBackground, in: RoundedRectangle(cornerRadius: 10))
                     }
-                    .accessibilityLabel("Sort order")
+                    .padding(8)
+                    .background(Color.appSecondaryBackground, in: RoundedRectangle(cornerRadius: 10))
+
+                    if let findMode {
+                        findModeToggle(findMode)
+                    }
+
+                    if mode == .list, let sort {
+                        Menu {
+                            Picker("Sort", selection: sort) {
+                                ForEach(ENListSort.allCases) { s in
+                                    Text(s.displayName).tag(s)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .padding(9)
+                                .background(Color.appSecondaryBackground, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel("Sort order")
+                    }
                 }
             }
         }
         .padding(.horizontal)
         // A clear gap between the controls and the map or list they drive.
-        .padding(.bottom, 14)
+        .padding(.bottom, mode == .web ? 8 : 14)
     }
 
     /// What Find is pointed at — genre, artist, or Spotify — as a control of
@@ -1334,6 +1382,9 @@ struct ENGenreView: View {
                       modes: [.map, .list, .scan, .history])
             ZStack(alignment: .top) {
                 switch mode {
+                case .web:
+                    // Not offered inside a genre (see `modes:` above).
+                    EmptyView()
                 case .map, .scan:
                     artistMap(artists)
                 case .list:

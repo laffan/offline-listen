@@ -58,11 +58,12 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// the finished track or talk the AI organizer out of its go at it.
     let queuedTitle: String?
     let queuedArtist: String?
-    /// The **Shared Download List** item this job is downloading, when it
-    /// came from there (`enqueueShared`). Carried through a Spotify link's
-    /// resolution to the download it hands on to, through a restart, and
-    /// across a relaunch, so the list's status file can say what became of
-    /// the item (`SharedDownloadListStore`).
+    /// The list item this job is downloading, when it came from one
+    /// (`enqueueShared`): the **Shared Download List**, or — for an id
+    /// starting `browser:` — the built-in browser's Added list. Carried
+    /// through a Spotify link's resolution to the download it hands on to,
+    /// through a restart, and across a relaunch, so the list can say what
+    /// became of the item (`SharedDownloadListStore`, `BrowserListStore`).
     let sharedItemID: String?
 
     @Published var title: String
@@ -759,6 +760,9 @@ final class DownloadManager: ObservableObject {
     /// Where shared-list jobs report what became of their item. Set by the
     /// app once both exist; the app owns the store.
     weak var sharedList: SharedDownloadListStore?
+    /// The same for jobs started from the built-in browser's **+**, whose
+    /// ids start `browser:` (`BrowserListStore.owns`).
+    weak var browserList: BrowserListStore?
 
     /// How many downloads may run at once. Every phase that touches the
     /// embedded Python interpreter is serialized app-wide through
@@ -1263,8 +1267,10 @@ final class DownloadManager: ObservableObject {
     /// link resolves to a YouTube match first, as a pasted one does; anything
     /// else is downloaded as a single item — the extension only adds single
     /// tracks and videos, and a `watch?v=…&list=…` link is the video, not the
-    /// playlist around it.
-    func enqueueShared(_ items: [SharedListItem]) {
+    /// playlist around it. The built-in browser's **+** comes through here
+    /// too, one item at a time, with `browser:` ids; `origin` only names the
+    /// source in the log.
+    func enqueueShared(_ items: [SharedListItem], from origin: String = "the shared list") {
         guard !items.isEmpty else { return }
         let built: [DownloadJob] = items.map { item in
             let url = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1285,9 +1291,9 @@ final class DownloadManager: ObservableObject {
         built.forEach(reportShared)
         let rejected = built.filter { if case .failed = $0.state { return true } else { return false } }.count
         if rejected > 0 {
-            appLog("Rejected \(rejected) invalid URL(s) from the shared list.", level: .error, category: "Queue")
+            appLog("Rejected \(rejected) invalid URL(s) from \(origin).", level: .error, category: "Queue")
         }
-        appLog("Queued \(built.count - rejected) download(s) from the shared list.", category: "Queue")
+        appLog("Queued \(built.count - rejected) download(s) from \(origin).", category: "Queue")
         persistHistory()
         processNext()
     }
@@ -1304,23 +1310,25 @@ final class DownloadManager: ObservableObject {
         job.onStateChange = { [weak self] job in self?.reportShared(job) }
     }
 
-    /// Passes a shared-list job's state on to the list.
+    /// Passes a shared-list job's state on to the list it came from.
     private func reportShared(_ job: DownloadJob) {
-        guard let itemID = job.sharedItemID, let sharedList else { return }
+        guard let itemID = job.sharedItemID else { return }
+        let recorder: TrackedItemRecorder? = BrowserListStore.owns(itemID) ? browserList : sharedList
+        guard let recorder else { return }
         switch job.state {
         case .queued:
-            sharedList.record(itemID, state: .queued)
+            recorder.record(itemID, state: .queued, message: nil, title: nil, artist: nil)
         case .extracting, .downloading, .converting:
-            sharedList.record(itemID, state: .downloading)
+            recorder.record(itemID, state: .downloading, message: nil, title: nil, artist: nil)
         case .finished:
             // A Spotify link's own job only finds the video; the download it
             // hands the item on to is the one that finishes it.
             guard !job.isPlaylist else { return }
-            sharedList.record(itemID, state: .downloaded, title: job.title, artist: job.artist)
+            recorder.record(itemID, state: .downloaded, message: nil, title: job.title, artist: job.artist)
         case .failed(let message):
-            sharedList.record(itemID, state: .failed, message: message)
+            recorder.record(itemID, state: .failed, message: message, title: nil, artist: nil)
         case .cancelled:
-            sharedList.record(itemID, state: .cancelled)
+            recorder.record(itemID, state: .cancelled, message: nil, title: nil, artist: nil)
         }
     }
 

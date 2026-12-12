@@ -70,7 +70,9 @@ Settings**. There is no Player tab.
   must apply `.miniPlayerClearance()`; screens that ignore the bottom safe area
   (the noise maps) read `\.miniPlayerHeight` and pad themselves.
 - **Search** — `SearchView` (`BrowseView.swift`) is just the Every Noise
-  browser (`EveryNoiseView`) in its own stack.
+  browser (`EveryNoiseView`) in its own stack. On iOS its top-level mode bar
+  leads with a globe (`ENBrowseMode.web`, `rootModes`): the built-in web
+  browser, `WebBrowserView` — see *Built-in browser* below.
 - **Download** — `DownloadView`: link/search field, Audio/Video toggle, queue
   (album jobs fold into one group). The tab badge counts active + queued jobs.
 - **Library** — `LibraryTabView` (in `RootView.swift`) holds `LibraryView`
@@ -125,6 +127,7 @@ through to draining `SharedInbox`.
 | Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
 | Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
 | Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks, `enqueueShared`), `DownloadView.swift`, `SharedDownloadList.swift` (the shared list's file formats, `SharedDownloadListStore`) |
+| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, the page script, address bar, `BrowserSidebar`), `BrowserLists.swift` (both platforms: `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
 | Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
 | Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
 | Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
@@ -148,6 +151,7 @@ All app data is local; the iOS app uses `Documents/` (`AppPaths`).
 | `spotify-catalogue.json` | Spotify metadata cache — kept indefinitely. |
 | `sync-roots.json`, `sync-manifest.json`, `sync-pending.json`, `Synced/<root>/` | Local sync roots, import stamps, export journal, replica copies. |
 | `shared-list-status.json` | The app's own copy of every Shared Download List status it has reported (the folder may be unreachable when a job changes). The folder's bookmark is `UserDefaults` `sharedListFolderBookmark`. |
+| `browser-history.json`, `browser-added.json` | The built-in browser's Listened (300 newest) and Added lists. Sign-ins live in WebKit's default website data store, not here. |
 | `Artwork/`, `FolderArtwork/`, `MixtapeCovers/`, `Subtitles/` | Per-track/folder art, mixtape covers, `.vtt` captions. |
 | `EveryNoiseUpdates/` | Harvested dataset additions (JSONL). |
 | `diagnostics.log`, `diagnostics-previous.log` | Synchronous mirror of the Log, rolled at launch. |
@@ -365,6 +369,50 @@ and the extension carries sandbox read-write exceptions for
 `~/Library/Mobile Documents/` and `~/Library/CloudStorage/` — which limits the
 folder to those two places.
 
+## Built-in browser
+
+iOS only (the Mac has Safari and the extension). The globe mode in
+`EveryNoiseView` mounts `WebBrowserView` the first time it's chosen and then
+keeps it mounted, hidden (`opacity 0`, no hit testing) under the other modes,
+so the page isn't reloaded and keeps playing. `WebBrowserModel` is a
+`@StateObject` of `EveryNoiseView`; its `WKWebView` is created on first use
+and re-parented into each container (`BrowserWebView`).
+
+- **Sign-ins persist**: `websiteDataStore = .default()` (on disk). The user
+  agent gets `applicationNameForUserAgent = "Mobile/15E148 Safari/604.1"`, the
+  suffix other iOS browsers use, because sites can treat a bare web view as
+  unsupported. Google refuses its sign-in in embedded web views
+  (`disallowed_useragent`, enforced since 2021); nothing here tries to get
+  round that.
+- **Page script** (`WebBrowserModel.pageScript`): one `WKUserScript` at
+  document end, main frame only, in a named `WKContentWorld`, so the page's
+  own JavaScript can't see it. It defines `browser.runtime.sendMessage` as a
+  post to the `offlineListen` message handler, watches for unmuted media
+  starting (`play` events in capture, plus Media Session `playbackState`),
+  and runs `content-spotify.js` / `content-youtube.js` — the extension's
+  files, bundled as app resources by `SOURCE_ROOT` paths in the pbxproj, so
+  there is one copy — only on their hosts. `played` messages are accepted
+  only from those hosts and only with a link of the two normalised shapes
+  (`BrowserPlayedTrack`). The handler is held through a weak proxy (the
+  content controller retains handlers).
+- **Audio hand-off**: page media starting pauses `PlaybackManager` and stops
+  `ENPreviewPlayer`; either of them starting calls
+  `pauseAllMediaPlayback`. Non-HTTP(S) navigations (app links such as
+  `spotify:`) are cancelled; `target=_blank` loads in place.
+- **Sidebar** (`BrowserSidebar`): beside the page at regular width, a sheet
+  (medium/large detents) at compact width. **+** calls
+  `BrowserListStore.add`, which records a `BrowserAddition` and queues it
+  through `DownloadManager.enqueueShared` with an id `browser:<UUID>` — so it
+  gets everything a Shared List item gets (single-track Spotify resolution,
+  `sharedListQuality`, resume, restart). `reportShared` sends a job's states
+  to `browserList` when `BrowserListStore.owns(id)`, else to `sharedList`
+  (both are `TrackedItemRecorder`s). Downloaded is sticky. A failed or
+  cancelled item offers **+** / retry again; removing an item from Added
+  doesn't touch its download. The Shared List tab uses
+  `SharedDownloadListStore.refresh()` (read-only) and
+  `downloadList(using:inline: true)`, whose outcome goes to `inlineOutcome`
+  rather than the Download tab's alert.
+
 ## Playback
 
 - `PlaybackManager.play(_:in:restrictToCategory:)`: aggregated lists keep
@@ -503,6 +551,14 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
   before).
 - YouTube gating changes frequently: client order, PO tokens and the JS
   solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.
+- Built-in browser: not yet built with the Apple SDKs or run on a device.
+  `BrowserLists.swift` was compiled and exercised on Linux; the page script
+  was run in jsdom against hand-made Spotify, YouTube and m.youtube.com
+  markup; `WebBrowserView.swift` has only been read. Unverified: that
+  Spotify's web player plays in a `WKWebView` on an iPhone (Spotify lists
+  Safari 15+ and Chrome 87+ on iOS, and Chrome on iOS is a WebKit view, so it
+  should), what Spotify's mobile layout exposes to `content-spotify.js`, and
+  whether audio keeps playing with the app in the background.
 - Shared Download List: not yet built with the Apple SDKs. The store's file
   logic was compiled and exercised on Linux against stubbed Apple APIs; the
   `DownloadManager` hooks, the Download button and the Settings section were

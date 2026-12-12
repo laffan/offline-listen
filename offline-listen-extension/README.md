@@ -124,9 +124,16 @@ Extension/
     background.js                   listening history (storage.local), native bridge
     content-spotify.js              now-playing detection on open.spotify.com
     content-youtube.js              now-playing detection on YouTube / YouTube Music
+                                    (both also run in the iOS app's built-in browser)
     popup.html, popup.css, popup.js the toolbar popup
     images/                         icons (generated from the app's icon)
 ```
+
+The two content scripts are also bundled into the Offline Listen iOS app,
+whose Search tab has a built-in browser with the same lists. There they run
+with a stand-in for `browser.runtime.sendMessage`, the only extension API they
+use; keep it that way, or give the stand-in in
+`OfflineListen/WebBrowserView.swift` whatever else they come to need.
 
 The project file is written by hand, like the main one. Adding a source file
 means its `PBXFileReference`, a `PBXBuildFile` per target that compiles it,

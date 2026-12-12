@@ -181,7 +181,7 @@ enum SharedListOutcome: Identifiable, Equatable {
 /// item (a restart from the Download tab, say) doesn't take back a track that
 /// is already in the library.
 @MainActor
-final class SharedDownloadListStore: ObservableObject {
+final class SharedDownloadListStore: ObservableObject, TrackedItemRecorder {
     /// The folder's name, kept even while it can't be resolved so Settings
     /// can say which folder is missing. Nil when none is configured.
     @Published private(set) var folderName: String?
@@ -190,11 +190,22 @@ final class SharedDownloadListStore: ObservableObject {
     /// What the last press came to, for the Download tab's alert. Cleared by
     /// the alert.
     @Published var lastOutcome: SharedListOutcome?
+    /// The same for a press in the built-in browser's sidebar, which says it
+    /// in place (see `downloadList(using:inline:)`).
+    @Published var inlineOutcome: SharedListOutcome?
+    /// The list as last read (`downloadList` or `refresh`), for the browser's
+    /// sidebar. Empty until the folder has been read once.
+    @Published private(set) var items: [SharedListItem] = []
+    /// True while `refresh` is reading the folder.
+    @Published private(set) var isReading = false
+    /// Why the last `refresh` came back empty-handed, if it did.
+    @Published private(set) var readProblem: SharedListOutcome?
 
     private var folderURL: URL?
     private var accessingFolder = false
-    /// Item id → what became of it. The source of truth for the status file.
-    private var statuses: [String: SharedStatusEntry] = [:]
+    /// Item id → what became of it. The source of truth for the status file;
+    /// published so the browser's sidebar redraws as downloads move.
+    @Published private(set) var statuses: [String: SharedStatusEntry] = [:]
     /// The pending write of the status file — writes are coalesced, since a
     /// single download reports three or four states in quick succession.
     private var pendingWrite: Task<Void, Never>?
@@ -247,6 +258,9 @@ final class SharedDownloadListStore: ObservableObject {
         release()
         UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
         folderName = nil
+        items = []
+        readProblem = nil
+        inlineOutcome = nil
         appLog("Stopped using a Shared Download List folder.", category: "Shared List")
     }
 
@@ -282,86 +296,122 @@ final class SharedDownloadListStore: ObservableObject {
     /// Reads the newest list from the folder and queues every item this app
     /// hasn't downloaded and isn't already downloading. Videos take the best
     /// quality on offer without asking (see `DownloadManager.enqueueShared`).
-    func downloadList(using downloads: DownloadManager) {
+    /// The outcome goes to `lastOutcome` (the Download tab's alert), or with
+    /// `inline` to `inlineOutcome`, which the built-in browser's sidebar
+    /// shows in place — an alert bound in another tab would try to present
+    /// from a screen that isn't up.
+    func downloadList(using downloads: DownloadManager, inline: Bool = false) {
         guard !isFetching else { return }
+        isFetching = true
+        appLog("Reading the shared list…", category: "Shared List")
+        Task {
+            defer { isFetching = false }
+            let outcome: SharedListOutcome
+            switch await readFolder() {
+            case .failed(let problem):
+                outcome = problem
+            case .read(let items):
+                var fresh: [SharedListItem] = []
+                var downloaded = 0
+                var inQueue = 0
+                for item in items {
+                    if statuses[item.id]?.itemState == .downloaded {
+                        downloaded += 1
+                    } else if downloads.hasUnfinishedJob(forSharedItem: item.id) {
+                        inQueue += 1
+                    } else {
+                        fresh.append(item)
+                    }
+                }
+                appLog("Shared list: \(items.count) item(s) — \(fresh.count) to queue, \(downloaded) downloaded, \(inQueue) already queued.",
+                       category: "Shared List")
+                if fresh.isEmpty {
+                    outcome = .nothingNew(total: items.count, alreadyDownloaded: downloaded,
+                                          alreadyQueued: inQueue)
+                } else {
+                    downloads.enqueueShared(fresh)
+                    outcome = .queued(count: fresh.count, alreadyDownloaded: downloaded,
+                                      alreadyQueued: inQueue)
+                }
+                // The status file is brought up to date even when nothing new
+                // was queued: the folder may be new, or last time's write may
+                // not have reached it.
+                scheduleWrite(immediately: true)
+            }
+            if inline { inlineOutcome = outcome } else { lastOutcome = outcome }
+        }
+    }
+
+    /// Reads the list and the status file without queueing anything, so the
+    /// browser's sidebar can show what's on the list and how each item went.
+    func refresh() async {
+        guard isConfigured, !isFetching, !isReading else { return }
+        isReading = true
+        defer { isReading = false }
+        switch await readFolder() {
+        case .read:
+            readProblem = nil
+        case .failed(let problem):
+            readProblem = problem
+        }
+    }
+
+    /// What this app last reported for an item, if anything.
+    func status(for itemID: String) -> SharedStatusEntry? {
+        statuses[itemID]
+    }
+
+    private enum FolderRead {
+        case read([SharedListItem])
+        case failed(SharedListOutcome)
+    }
+
+    /// Reads the newest list and status file from the folder. Another device
+    /// on the same folder may have downloaded some items already, so its
+    /// statuses are folded in first; the list's items become `items`.
+    private func readFolder() async -> FolderRead {
         if folderURL == nil { resolve() }
         guard let folder = folderURL else {
-            lastOutcome = .unreachable(folder: folderName ?? "The shared list folder")
-            return
+            return .failed(.unreachable(folder: folderName ?? "The shared list folder"))
         }
         let name = folderName ?? folder.lastPathComponent
-        isFetching = true
-        appLog("Reading the shared list from \"\(name)\"…", category: "Shared List")
-        let listURL = folder.appendingPathComponent(SharedListFiles.list)
-        let statusURL = folder.appendingPathComponent(SharedListFiles.status)
-        Task {
-            let listData = await Self.readNewest(listURL)
-            // Another device on the same folder may have downloaded some of
-            // these already; its record is folded in before deciding.
-            let statusData = try? await Self.readNewest(statusURL).get()
-            defer { isFetching = false }
+        let listData = await Self.readNewest(folder.appendingPathComponent(SharedListFiles.list))
+        let statusData = try? await Self.readNewest(folder.appendingPathComponent(SharedListFiles.status)).get()
 
-            if let statusData,
-               let remote = try? JSONDecoder().decode(SharedStatusDocument.self, from: statusData) {
-                adopt(remote.items)
-            }
-
-            let data: Data
-            switch listData {
-            case .success(let read):
-                data = read
-            case .failure(let error):
-                if Self.isMissingFile(error) {
-                    appLog("No shared list in \"\(name)\" yet.", level: .warning, category: "Shared List")
-                    lastOutcome = .noList(folder: name)
-                } else {
-                    appLog("Couldn't read the shared list: \(error.localizedDescription)",
-                           level: .error, category: "Shared List")
-                    lastOutcome = .unreachable(folder: name)
-                }
-                return
-            }
-
-            let document: SharedListDocument
-            do {
-                document = try JSONDecoder().decode(SharedListDocument.self, from: data)
-            } catch {
-                appLog("The shared list isn't in a format this app reads: \(error.localizedDescription)",
-                       level: .error, category: "Shared List")
-                lastOutcome = .unreadable("\(SharedListFiles.list) in “\(name)” isn't in a format this version of Offline Listen understands.")
-                return
-            }
-
-            let items = document.items.filter {
-                !$0.id.isEmpty && !$0.url.trimmingCharacters(in: .whitespaces).isEmpty
-            }
-            var fresh: [SharedListItem] = []
-            var downloaded = 0
-            var inQueue = 0
-            for item in items {
-                if statuses[item.id]?.itemState == .downloaded {
-                    downloaded += 1
-                } else if downloads.hasUnfinishedJob(forSharedItem: item.id) {
-                    inQueue += 1
-                } else {
-                    fresh.append(item)
-                }
-            }
-            appLog("Shared list: \(items.count) item(s) — \(fresh.count) to queue, \(downloaded) downloaded, \(inQueue) already queued.",
-                   category: "Shared List")
-            if fresh.isEmpty {
-                lastOutcome = .nothingNew(total: items.count, alreadyDownloaded: downloaded,
-                                          alreadyQueued: inQueue)
-            } else {
-                downloads.enqueueShared(fresh)
-                lastOutcome = .queued(count: fresh.count, alreadyDownloaded: downloaded,
-                                      alreadyQueued: inQueue)
-            }
-            // The status file is brought up to date even when nothing new
-            // was queued: the folder may be new, or last time's write may
-            // not have reached it.
-            scheduleWrite(immediately: true)
+        if let statusData,
+           let remote = try? JSONDecoder().decode(SharedStatusDocument.self, from: statusData) {
+            adopt(remote.items)
         }
+
+        let data: Data
+        switch listData {
+        case .success(let read):
+            data = read
+        case .failure(let error):
+            if Self.isMissingFile(error) {
+                appLog("No shared list in \"\(name)\" yet.", level: .warning, category: "Shared List")
+                items = []
+                return .failed(.noList(folder: name))
+            }
+            appLog("Couldn't read the shared list: \(error.localizedDescription)",
+                   level: .error, category: "Shared List")
+            return .failed(.unreachable(folder: name))
+        }
+
+        let document: SharedListDocument
+        do {
+            document = try JSONDecoder().decode(SharedListDocument.self, from: data)
+        } catch {
+            appLog("The shared list isn't in a format this app reads: \(error.localizedDescription)",
+                   level: .error, category: "Shared List")
+            return .failed(.unreadable("\(SharedListFiles.list) in “\(name)” isn't in a format this version of Offline Listen understands."))
+        }
+
+        let read = document.items.filter {
+            !$0.id.isEmpty && !$0.url.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        items = read
+        return .read(read)
     }
 
     // MARK: Status

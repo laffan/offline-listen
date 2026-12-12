@@ -19,6 +19,9 @@ struct OfflineListenApp: App {
     /// The Shared Download List: Settings chooses its folder, the Download
     /// tab reads it, and the queue reports back to it.
     @StateObject private var sharedList: SharedDownloadListStore
+    /// The Search tab's built-in browser's Listened and Added lists. App-level
+    /// because the queue reports to it, like the shared list.
+    @StateObject private var browserLists: BrowserListStore
     /// Where a tapped home-screen widget row is parked until the screen that
     /// can act on it is up.
     @StateObject private var router = AppRouter()
@@ -44,6 +47,9 @@ struct OfflineListenApp: App {
         let sharedList = SharedDownloadListStore()
         downloads.sharedList = sharedList
         _sharedList = StateObject(wrappedValue: sharedList)
+        let browserLists = BrowserListStore()
+        downloads.browserList = browserLists
+        _browserLists = StateObject(wrappedValue: browserLists)
         _everyNoiseUpdates = StateObject(wrappedValue: ENUpdateStore())
         let playback = PlaybackManager(library: library)
         _playback = StateObject(wrappedValue: playback)
@@ -105,6 +111,7 @@ struct OfflineListenApp: App {
                 .environmentObject(localSync)
                 .environmentObject(everyNoiseUpdates)
                 .environmentObject(sharedList)
+                .environmentObject(browserLists)
                 .environmentObject(router)
                 // Shared rather than owned here: the extractors reach it as a
                 // singleton (they have no view context), and this is what puts

@@ -73,14 +73,21 @@
             const shownID = flexy && flexy.getAttribute("video-id");
             if (shownID && shownID !== id) return null;
         }
+        // The mobile site (m.youtube.com, which the app's own browser gets on
+        // an iPhone) has none of the desktop page's elements; the Media
+        // Session the player fills in, then the tab title, stand in.
+        const session = mediaSessionMetadata();
         const title = text("ytd-watch-metadata #title h1")
             || text("h1.ytd-watch-metadata")
             || text("#title h1")
+            || (session && session.title)
             || document.title.replace(/^\(\d+\)\s*/, "").replace(/\s*-\s*YouTube$/, "").trim();
         const artist = text("ytd-watch-metadata ytd-channel-name a")
             || text("#owner #channel-name a")
             || text("ytd-video-owner-renderer #channel-name a")
-            || text(".slim-owner-channel-name");
+            || text(".slim-owner-channel-name")
+            || (session && session.artist)
+            || "";
         return { title, artist };
     }
 

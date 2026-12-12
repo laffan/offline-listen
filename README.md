@@ -15,6 +15,17 @@ bundled and browsable offline. Tap a genre to see its artists laid out by
 sound, tap an artist to hear a 30-second sample, and (with Spotify set up) open
 their discography to preview or download songs and whole albums. Map, List,
 Scan and History modes, plus Find for genres, artists or Spotify.
+On iPhone and iPad a **globe** comes before Map: a web browser that opens on
+Spotify's web player (house button: Spotify, YouTube, YouTube Music) and keeps
+you signed in between launches. The sidebar button opens three lists:
+**Listened** — anything played there for more than a few seconds, with a
+**+** beside each track that downloads it straight away (YouTube's **+** asks
+audio or video; videos take the best quality on offer without asking) —
+**Added**, with how each of those downloads is going, and the **Shared List**
+the Mac's Safari extension keeps, with its own Download Shared List button. Starting the app's player or
+a preview pauses the page, and the page starting pauses them. Signing in with
+Google (and so to YouTube) may be refused: Google doesn't allow sign-in inside
+apps' built-in browsers.
 
 **Download** — paste a link (YouTube, Vimeo, SoundCloud and anything else
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
