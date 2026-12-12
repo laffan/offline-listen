@@ -57,7 +57,8 @@ seconds for iCloud Drive, sometimes longer.
   markup isn't documented and changes; the script reads the track link several
   ways (a `/track/<id>` link, or `spotify:track:<id>` in the title link's
   query) and the title and artist from the bar, the browser's Media Session,
-  or failing those the text of the track link.
+  or failing those the text of the track link. It also reports the playback
+  bar's length ("2:43"), which only the iOS app's built-in browser uses.
   If it can find the title but not the link, the track still appears, with the
   **+** greyed out and a note saying the link couldn't be found. Podcasts and
   audiobooks aren't recorded.

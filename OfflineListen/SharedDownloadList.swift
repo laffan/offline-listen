@@ -57,6 +57,11 @@ struct SharedListItem: Codable, Identifiable, Equatable {
     var title: String?
     var artist: String?
     var addedAt: String?
+    /// The track's length in seconds, as the page showed it. Only the
+    /// built-in browser's items carry it (the extension's file leaves it
+    /// out); without Spotify credentials it's what keeps a title search from
+    /// taking a live version or a cover (`DownloadJob.pageTrack`).
+    var duration: Double? = nil
 
     var downloadMode: DownloadMode { DownloadMode(rawValue: mode) ?? .audio }
 }

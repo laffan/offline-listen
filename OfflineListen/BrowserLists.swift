@@ -12,7 +12,129 @@ import Foundation
 ///
 /// The pages are watched by the extension's own content scripts
 /// (`offline-listen-extension/Extension/Resources/content-*.js`, bundled into
-/// the app), so a track counts here exactly when it would in Safari.
+/// the app), so a track counts here exactly when it would in Safari. Two more
+/// ways in skip Listened: the toolbar's **+**, for the track or video the
+/// page itself is about, and the **+** the browser puts beside each row of a
+/// Spotify tracklist.
+
+// MARK: - Links
+
+/// A page the browser can download: a Spotify track or a YouTube video, read
+/// off an address or a link and normalised to the one shape the lists and the
+/// download queue use.
+struct BrowserLink: Equatable {
+    /// "spotify" or "youtube".
+    let source: String
+    let id: String
+    /// `https://open.spotify.com/track/<id>` or
+    /// `https://www.youtube.com/watch?v=<id>`.
+    let url: String
+
+    /// Spotify has no video; YouTube offers both.
+    var modes: [DownloadMode] { source == "spotify" ? [.audio] : [.audio, .video] }
+
+    init?(string: String?) {
+        guard let string, let url = URL(string: string) else { return nil }
+        self.init(url)
+    }
+
+    /// Spotify: `open.spotify.com/track/<id>`, also behind a locale prefix
+    /// (`/intl-de/track/…`) or as an embed, with any query (`?si=…`).
+    /// YouTube: `watch?v=`, Shorts, live and embed paths on any of its hosts,
+    /// and `youtu.be/<id>`.
+    init?(_ url: URL?) {
+        guard let url, let host = url.host?.lowercased(),
+              url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" else { return nil }
+        var path = url.pathComponents.filter { $0 != "/" }
+        switch host {
+        case "open.spotify.com", "play.spotify.com":
+            if let first = path.first, first.range(of: #"^intl-[a-z]{2}([_-][a-z0-9]+)?$"#,
+                                                     options: [.regularExpression, .caseInsensitive]) != nil {
+                path.removeFirst()
+            }
+            if path.first == "embed" { path.removeFirst() }
+            guard path.count >= 2, path[0] == "track", Self.matches(path[1], #"^[A-Za-z0-9]{22}$"#) else { return nil }
+            self.init(source: "spotify", id: path[1])
+        case "www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com":
+            let id: String?
+            if path == ["watch"] {
+                id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first { $0.name == "v" }?.value
+            } else if path.count >= 2, ["shorts", "live", "embed"].contains(path[0]) {
+                id = path[1]
+            } else {
+                id = nil
+            }
+            guard let id, Self.matches(id, Self.videoID) else { return nil }
+            self.init(source: "youtube", id: id)
+        case "youtu.be":
+            guard let id = path.first, Self.matches(id, Self.videoID) else { return nil }
+            self.init(source: "youtube", id: id)
+        default:
+            return nil
+        }
+    }
+
+    private init(source: String, id: String) {
+        self.source = source
+        self.id = id
+        self.url = source == "spotify"
+            ? "https://open.spotify.com/track/\(id)"
+            : "https://www.youtube.com/watch?v=\(id)"
+    }
+
+    private static let videoID = #"^[A-Za-z0-9_-]{11}$"#
+
+    private static func matches(_ value: String, _ pattern: String) -> Bool {
+        value.range(of: pattern, options: .regularExpression) != nil
+    }
+}
+
+/// A track's length from page-side data: seconds as a number, or the
+/// "2:43" / "1:02:03" a page prints. Nil for anything else, or anything
+/// shorter than a second or longer than ten hours.
+func browserDuration(_ value: Any?) -> Double? {
+    var seconds: Double?
+    if let number = value as? Double {
+        seconds = number
+    } else if let text = (value as? String)?.trimmingCharacters(in: .whitespaces),
+              text.range(of: #"^\d{1,2}(:\d{2}){1,2}$"#, options: .regularExpression) != nil {
+        seconds = text.split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) }
+    }
+    guard let seconds, seconds.isFinite, seconds >= 1, seconds <= 36_000 else { return nil }
+    return seconds.rounded()
+}
+
+/// A track a page offered for download — the **+** beside a Spotify
+/// tracklist row, or the page the toolbar's **+** reads. Page-side data, so
+/// it's checked as a played report is: the link must parse, or it's dropped.
+struct BrowserPageTrack: Equatable {
+    let link: BrowserLink
+    let title: String
+    let artist: String
+    /// Seconds, when the page showed a length.
+    let duration: Double?
+
+    init?(message track: [String: Any]) {
+        guard let link = BrowserLink(string: track["url"] as? String) else { return nil }
+        self.init(link: link,
+                  title: track["title"] as? String ?? "",
+                  artist: track["artist"] as? String ?? "",
+                  duration: browserDuration(track["duration"]))
+    }
+
+    /// A blank title reads as the link's kind ("Spotify track"), which the
+    /// queue shows until the download names it.
+    init(link: BrowserLink, title: String, artist: String, duration: Double?) {
+        self.link = link
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = title.isEmpty
+            ? (link.source == "spotify" ? "Spotify track" : "YouTube video")
+            : String(title.prefix(300))
+        self.artist = String(artist.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        self.duration = duration
+    }
+}
 
 /// A track a page reported, as the content scripts send it.
 struct BrowserPlayedTrack: Equatable {
@@ -27,6 +149,8 @@ struct BrowserPlayedTrack: Equatable {
     let url: String?
     let title: String
     let artist: String
+    /// Seconds, when the page showed a length.
+    var duration: Double? = nil
 
     /// Reads a `{ type: "played", track: {…} }` message's track. Page-side
     /// data, so everything is checked: the link must be one of the two
@@ -42,14 +166,17 @@ struct BrowserPlayedTrack: Equatable {
         self.artist = String(((track["artist"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
         self.url = (track["url"] as? String).flatMap(Self.validURL)
+        self.duration = browserDuration(track["duration"])
     }
 
-    init(source: String, key: String, url: String?, title: String, artist: String) {
+    init(source: String, key: String, url: String?, title: String, artist: String,
+         duration: Double? = nil) {
         self.source = source
         self.key = key
         self.url = url
         self.title = title
         self.artist = artist
+        self.duration = duration
     }
 
     private static func validURL(_ string: String) -> String? {
@@ -73,6 +200,8 @@ struct BrowserHistoryEntry: Codable, Identifiable, Equatable {
     var firstPlayed: Date
     var lastPlayed: Date
     var plays: Int
+    /// Seconds, when the page showed a length.
+    var duration: Double? = nil
 
     var id: String { key }
     /// Spotify has no video; everything else offers both.
@@ -96,6 +225,9 @@ struct BrowserAddition: Codable, Identifiable, Equatable {
     var message: String?
     var updatedAt: Date
     var downloadedAt: Date?
+    /// Seconds, when the page showed a length — passed to the queue with the
+    /// link, and kept for a retry.
+    var duration: Double? = nil
 }
 
 /// Anything that wants to hear what became of a download it asked for: the
@@ -150,11 +282,13 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
             entry.title = track.title
             if !track.artist.isEmpty { entry.artist = track.artist }
             if let url = track.url { entry.url = url }
+            if let duration = track.duration { entry.duration = duration }
             history.insert(entry, at: 0)
         } else {
             history.insert(BrowserHistoryEntry(key: track.key, source: track.source, url: track.url,
                                                title: track.title, artist: track.artist,
-                                               firstPlayed: now, lastPlayed: now, plays: 1), at: 0)
+                                               firstPlayed: now, lastPlayed: now, plays: 1,
+                                               duration: track.duration), at: 0)
         }
         if history.count > Self.historyLimit {
             history.removeLast(history.count - Self.historyLimit)
@@ -188,6 +322,21 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
         return latest.state == .failed || latest.state == .cancelled
     }
 
+    /// The modes **+** still offers for a link, in the link's own order.
+    func remainingModes(for link: BrowserLink) -> [DownloadMode] {
+        link.modes.filter { canAdd(link.url, mode: $0) }
+    }
+
+    /// How each link's newest addition stands, keyed by link — what the
+    /// **+** buttons drawn into a Spotify page show.
+    static func states(of additions: [BrowserAddition]) -> [String: SharedItemState] {
+        var states: [String: SharedItemState] = [:]
+        for addition in additions where states[addition.url] == nil {
+            states[addition.url] = addition.state
+        }
+        return states
+    }
+
     /// Downloads a listened track — straight into the queue, as the Shared
     /// Download List's items go (`DownloadManager.enqueueShared`): a Spotify
     /// link is matched to YouTube first, and a video takes the best quality
@@ -195,17 +344,27 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
     func add(_ entry: BrowserHistoryEntry, mode: DownloadMode, using downloads: DownloadManager) {
         guard let url = entry.url else { return }
         add(url: url, mode: entry.source == "spotify" ? .audio : mode, source: entry.source,
-            title: entry.title, artist: entry.artist, using: downloads)
+            title: entry.title, artist: entry.artist, duration: entry.duration, using: downloads)
+    }
+
+    /// Downloads a track a page offered — the toolbar's **+**, or one drawn
+    /// beside a Spotify tracklist row. Nothing goes on Listened: it wasn't
+    /// played.
+    func add(_ track: BrowserPageTrack, mode: DownloadMode, using downloads: DownloadManager) {
+        add(url: track.link.url, mode: track.link.source == "spotify" ? .audio : mode,
+            source: track.link.source, title: track.title, artist: track.artist,
+            duration: track.duration, using: downloads)
     }
 
     /// Tries a failed or cancelled addition again.
     func retry(_ addition: BrowserAddition, using downloads: DownloadManager) {
         add(url: addition.url, mode: addition.mode, source: addition.source,
-            title: addition.title, artist: addition.artist, using: downloads)
+            title: addition.title, artist: addition.artist, duration: addition.duration,
+            using: downloads)
     }
 
     private func add(url: String, mode: DownloadMode, source: String, title: String, artist: String,
-                     using downloads: DownloadManager) {
+                     duration: Double?, using downloads: DownloadManager) {
         guard canAdd(url, mode: mode) else { return }
         // A retry replaces the failed or cancelled entry rather than stacking
         // a second one under it.
@@ -214,11 +373,12 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
         let addition = BrowserAddition(id: Self.idPrefix + UUID().uuidString, url: url, mode: mode,
                                        source: source, title: title, artist: artist,
                                        addedAt: now, state: .queued, message: nil,
-                                       updatedAt: now, downloadedAt: nil)
+                                       updatedAt: now, downloadedAt: nil, duration: duration)
         additions.insert(addition, at: 0)
         saveAdditions()
         let item = SharedListItem(id: addition.id, url: url, mode: mode.rawValue, source: source,
-                                  title: title, artist: artist.isEmpty ? nil : artist, addedAt: nil)
+                                  title: title, artist: artist.isEmpty ? nil : artist, addedAt: nil,
+                                  duration: duration)
         downloads.enqueueShared([item], from: "the browser")
     }
 

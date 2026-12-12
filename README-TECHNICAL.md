@@ -127,7 +127,7 @@ through to draining `SharedInbox`.
 | Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
 | Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
 | Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks, `enqueueShared`), `DownloadView.swift`, `SharedDownloadList.swift` (the shared list's file formats, `SharedDownloadListStore`) |
-| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, the page script, address bar, `BrowserSidebar`), `BrowserLists.swift` (both platforms: `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
+| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, desktop/mobile per site, the page script, address bar and toolbar **+**, `BrowserSidebar`), `browser-page.js` (the app's own page script: `offlineListenPageTrack`, the tracklist **+**), `BrowserLists.swift` (both platforms: `BrowserLink`, `BrowserPageTrack`, `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
 | Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
 | Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
 | Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
@@ -333,7 +333,8 @@ environment object created in `OfflineListenApp` and held weakly by
   (`hasUnfinishedJob(forSharedItem:)`) goes to `enqueueShared`. The result is a
   `SharedListOutcome`; everything but a plain "queued" is shown as an alert.
 - `enqueueShared`: a Spotify link becomes a resolver job (`isPlaylist`,
-  `spotifyRef`, the list's title/artist as `queuedTitle`/`queuedArtist`), which
+  `spotifyRef`, the list's title/artist as `queuedTitle`/`queuedArtist`, and
+  its `duration` as `queuedDuration`), which
   must resolve to **one track** (`SharedListError.notASingleTrack` otherwise —
   the extension only adds track links); its child carries the same
   `sharedItemID`. Anything else goes through `makeJob`, with
@@ -378,12 +379,30 @@ so the page isn't reloaded and keeps playing. `WebBrowserModel` is a
 `@StateObject` of `EveryNoiseView`; its `WKWebView` is created on first use
 and re-parented into each container (`BrowserWebView`).
 
-- **Sign-ins persist**: `websiteDataStore = .default()` (on disk). The user
-  agent gets `applicationNameForUserAgent = "Mobile/15E148 Safari/604.1"`, the
-  suffix other iOS browsers use, because sites can treat a bare web view as
-  unsupported. Google refuses its sign-in in embedded web views
-  (`disallowed_useragent`, enforced since 2021); nothing here tries to get
-  round that.
+- **Sign-ins persist**: `websiteDataStore = .default()` (on disk). Google
+  refuses its sign-in in embedded web views (`disallowed_useragent`, enforced
+  since 2021); nothing here tries to get round that.
+- **Desktop or mobile, per site** (`BrowserSiteMode`): open.spotify.com picks
+  its page on the server by `User-Agent`. Checked with curl (December 2026):
+  Mac Safari's exact shape (`… (KHTML, like Gecko) Version/x Safari/605.1.15`)
+  gets the desktop web player; an iPhone UA, an iPad UA, a Mac UA ending
+  `Mobile/15E148 Safari/604.1` (what the first build sent on an iPad, where
+  WebKit's desktop UA appends the app name) and a Mac UA with no Safari
+  version all get `mobile-web-player`. So the user agent is always set
+  explicitly (`customUserAgent`, `WebBrowserModel.userAgent(for:)`), with
+  `WKWebpagePreferences.preferredContentMode` to match, in
+  `decidePolicyFor:preferences:` for main-frame http(s) navigations. WebKit
+  also carried a site quirk that sent iPads an iPhone UA for spotify.com in
+  mobile mode (removed upstream in May 2026, bugs.webkit.org 315333); asking
+  for desktop mode keeps that path out of it. A `customUserAgent` set while a
+  navigation is being decided only reaches the next request (bugs.webkit.org
+  313542), so a main-frame GET whose site needs the other UA is cancelled and
+  loaded again with it; a POST or back/forward goes ahead as is. `load(_:)`
+  sets the UA before loading. Defaults: spotify.com desktop, else desktop on
+  iPad and mobile on iPhone; the house menu's Request Desktop/Mobile Website
+  stores an override per site (`site(of:)`: last two labels, three under a
+  two-letter TLD with a short second level) in `UserDefaults`
+  (`browserSiteModes`) and reloads.
 - **Page script** (`WebBrowserModel.pageScript`): one `WKUserScript` at
   document end, main frame only, in a named `WKContentWorld`, so the page's
   own JavaScript can't see it. It defines `browser.runtime.sendMessage` as a
@@ -391,10 +410,38 @@ and re-parented into each container (`BrowserWebView`).
   starting (`play` events in capture, plus Media Session `playbackState`),
   and runs `content-spotify.js` / `content-youtube.js` — the extension's
   files, bundled as app resources by `SOURCE_ROOT` paths in the pbxproj, so
-  there is one copy — only on their hosts. `played` messages are accepted
+  there is one copy — only on their hosts, then the app's own
+  `browser-page.js`. `played` messages are accepted
   only from those hosts and only with a link of the two normalised shapes
   (`BrowserPlayedTrack`). The handler is held through a weak proxy (the
   content controller retains handlers).
+- **Toolbar +**: `BrowserLink` parses the address (Spotify `/track/<id>`,
+  also under `/intl-xx/` or `/embed/`; YouTube `watch?v=`, `/shorts/`,
+  `/live/`, `/embed/`, `youtu.be`) into the normalised link; the button is
+  disabled unless it parses and `remainingModes(for:)` isn't empty, and shows
+  a check or an arrow once added. Tapping it asks the page
+  (`callAsyncJavaScript` in the content world →
+  `offlineListenPageTrack()`) for title, artist and length: the now-playing
+  bar when it's that track, the meta tags of Spotify's phone page, the
+  English `document.title` ("… - song and lyrics by … | Spotify"), then the
+  header's `h1` and `creator-link`s; YouTube uses the title, owner link and
+  `<video>` length. The call always returns an object (WebKit's Swift
+  result wrappers have trapped on a nil result).
+- **Tracklist +** (`browser-page.js`, open.spotify.com only): every
+  `[data-testid="tracklist-row"]` with a `/track/` link gets a
+  `button.offline-listen-add` inserted before its `more-button`, re-read on
+  each pass (a `MutationObserver` on child lists and `href`, debounced, plus a
+  2 s sweep) because rows are virtualised and recycled. The button stops
+  pointer, mouse, touch, key and double-click events so the row neither
+  selects nor plays, and posts `{type: "add", track: {url, title, artist,
+  duration}}` — artist from the row's `/artist/` links, length from its
+  `m:ss` cell. The app accepts it only from open.spotify.com and only if
+  `BrowserPageTrack` parses the link, and queues it as audio. The app pushes
+  each link's newest state (`BrowserListStore.states(of:)`) into the world
+  with `offlineListenStates(map)` whenever `additions` changes and after
+  each page load; a failed or cancelled track can be tapped again. Icons are
+  built with DOM calls, not `innerHTML`, in case the page's content policy
+  refuses markup.
 - **Audio hand-off**: page media starting pauses `PlaybackManager` and stops
   `ENPreviewPlayer`; either of them starting calls
   `pauseAllMediaPlayback`. Non-HTTP(S) navigations (app links such as
@@ -404,7 +451,8 @@ and re-parented into each container (`BrowserWebView`).
   `BrowserListStore.add`, which records a `BrowserAddition` and queues it
   through `DownloadManager.enqueueShared` with an id `browser:<UUID>` — so it
   gets everything a Shared List item gets (single-track Spotify resolution,
-  `sharedListQuality`, resume, restart). `reportShared` sends a job's states
+  `sharedListQuality`, resume, restart). The page's length rides along as
+  `SharedListItem.duration` → `DownloadJob.queuedDuration` (live jobs only). `reportShared` sends a job's states
   to `browserList` when `BrowserListStore.owns(id)`, else to `sharedList`
   (both are `TrackedItemRecorder`s). Downloaded is sticky. A failed or
   cancelled item offers **+** / retry again; removing an item from Added
@@ -460,6 +508,18 @@ Client Credentials only (public metadata). Credentials in the Keychain.
   `/tracks?ids=` sweep. `SpotifyUsageMeter` counts the day's requests.
 - Matching (`SpotifyResolver`): ISRC search first, then `"artist - title"`
   with a ±15 s duration gate; at most 200 tracks per paste.
+- **No credentials** (`runSpotify`): a single track is still resolved.
+  `SpotifyTrackPage` fetches `open.spotify.com/track/<id>` as an iPhone
+  (Safari on a Mac gets the web player's empty shell) and reads `og:title`,
+  `music:musician_description` (split on ", " only when that gives as many
+  names as there are `music:musician` tags — "Tyler, The Creator" stays
+  whole), `music:duration`, the album from `og:description` and `og:image`;
+  it refuses a page whose `og:url` names another track. No ISRC, so the match
+  is the title search with the duration gate. If the page can't be read, a
+  list item falls back to the name it came with (`DownloadJob.pageTrack`,
+  using `queuedDuration` when the browser supplied one); otherwise
+  `SpotifyError.trackPageUnreadable`. Albums, playlists and artists throw
+  `collectionNeedsCredentials`.
 
 ## Every Noise browser
 
@@ -551,14 +611,22 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
   before).
 - YouTube gating changes frequently: client order, PO tokens and the JS
   solver scripts (`ytdlp/scripts/VERSION`) are the usual places to look.
-- Built-in browser: not yet built with the Apple SDKs or run on a device.
-  `BrowserLists.swift` was compiled and exercised on Linux; the page script
-  was run in jsdom against hand-made Spotify, YouTube and m.youtube.com
-  markup; `WebBrowserView.swift` has only been read. Unverified: that
-  Spotify's web player plays in a `WKWebView` on an iPhone (Spotify lists
-  Safari 15+ and Chrome 87+ on iOS, and Chrome on iOS is a WebKit view, so it
-  should), what Spotify's mobile layout exposes to `content-spotify.js`, and
-  whether audio keeps playing with the app in the background.
+- Built-in browser: the first build has run on a device, where Spotify
+  served it the mobile page; the desktop-mode build has not yet been built
+  with the Apple SDKs or run. `BrowserLists.swift` and `SpotifyTrackPage`
+  were compiled and exercised on Linux (the page reader against Spotify's
+  real phone page, and live for two tracks); the page script and
+  `browser-page.js` were run in jsdom, the tracklist + against a row copied
+  from the web player; `WebBrowserView.swift` and the `DownloadManager`
+  changes have only been read. Unverified: that the desktop web player
+  *plays* in a `WKWebView` — on an iPhone especially, where WebKit offers
+  `ManagedMediaSource` but not `MediaSource`; whether Spotify keeps you
+  signed in across the user-agent change; that the `decidePolicyFor:
+  preferences:` cancel-and-reload doesn't fight a sign-in redirect; the
+  desktop layout's usability at iPhone width; and whether audio keeps playing
+  with the app in the background. If the desktop player won't play on a
+  device, Request Mobile Website on spotify.com goes back to the first
+  build's behaviour.
 - Shared Download List: not yet built with the Apple SDKs. The store's file
   logic was compiled and exercised on Linux against stubbed Apple APIs; the
   `DownloadManager` hooks, the Download button and the Settings section were

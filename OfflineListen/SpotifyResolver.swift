@@ -152,6 +152,120 @@ enum SpotifyResolver {
     }
 }
 
+// MARK: - A track's public page
+
+/// What a Spotify track's public page says about it: title, artists, length,
+/// album and cover, from the meta tags Spotify serves a phone's browser
+/// (`og:title`, `music:musician_description`, `music:duration`, `og:image`).
+/// Safari on a Mac gets the web player's empty shell instead, so the request
+/// goes as an iPhone.
+///
+/// One request, no credentials. It's how a single track link is matched to
+/// YouTube when no Spotify credentials are saved, which is what the built-in
+/// browser's **+** most often hands the queue. There's no ISRC this way, so
+/// the match is the title search with its length check.
+enum SpotifyTrackPage {
+    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+
+    static func track(id: String) async -> SpotifyTrack? {
+        guard let url = URL(string: "https://open.spotify.com/track/\(id)") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("en", forHTTPHeaderField: "Accept-Language")
+        request.timeoutInterval = 20
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let html = String(data: data, encoding: .utf8) else { return nil }
+            let track = parse(html, id: id)
+            if track == nil {
+                appLog("Spotify's page for track \(id) didn't say what it is.", level: .warning, category: "Spotify")
+            }
+            return track
+        } catch {
+            appLog("Couldn't load Spotify's page for track \(id): \(error.localizedDescription)",
+                   level: .warning, category: "Spotify")
+            return nil
+        }
+    }
+
+    /// Reads the page's meta tags. Nil unless the page is a song's and names
+    /// it — and, when it gives its own address, that it's this track's.
+    static func parse(_ html: String, id: String) -> SpotifyTrack? {
+        let meta = metaTags(in: html)
+        guard meta["og:type"]?.first == "music.song",
+              let title = meta["og:title"]?.first, !title.isEmpty else { return nil }
+        if let address = meta["og:url"]?.first, !address.contains(id) { return nil }
+
+        // "Artist, Artist · Album · Song · 2026"
+        let description = (meta["og:description"]?.first ?? "").components(separatedBy: " · ")
+        let named = meta["music:musician_description"]?.first ?? description.first ?? ""
+        // Artists come joined with ", ", and a name can hold one ("Tyler,
+        // The Creator"): the line is split only when it splits into as many
+        // names as the page links artists.
+        var artists = named.isEmpty ? [] : [named]
+        let parts = named.components(separatedBy: ", ")
+        if parts.count > 1, parts.count == meta["music:musician"]?.count { artists = parts }
+
+        let seconds = Int(meta["music:duration"]?.first ?? "") ?? 0
+        return SpotifyTrack(id: id, name: title, artists: artists,
+                            albumName: description.count >= 4 ? description[1] : "",
+                            durationMS: max(0, seconds) * 1000, isrc: nil,
+                            trackNumber: Int(meta["music:album:track"]?.first ?? ""),
+                            albumImageURL: meta["og:image"]?.first)
+    }
+
+    /// Every `<meta property|name="…" content="…">`, by name, in page order.
+    static func metaTags(in html: String) -> [String: [String]] {
+        guard let tag = try? NSRegularExpression(pattern: #"<meta\s[^>]*>"#, options: [.caseInsensitive]),
+              let attribute = try? NSRegularExpression(pattern: #"([a-zA-Z:-]+)\s*=\s*"([^"]*)""#) else { return [:] }
+        var found: [String: [String]] = [:]
+        let whole = NSRange(html.startIndex..., in: html)
+        for match in tag.matches(in: html, range: whole) {
+            guard let range = Range(match.range, in: html) else { continue }
+            let element = String(html[range])
+            var name: String?
+            var content: String?
+            for pair in attribute.matches(in: element, range: NSRange(element.startIndex..., in: element)) {
+                guard let keyRange = Range(pair.range(at: 1), in: element),
+                      let valueRange = Range(pair.range(at: 2), in: element) else { continue }
+                let key = element[keyRange].lowercased()
+                let value = decodeEntities(String(element[valueRange]))
+                if key == "property" || key == "name" { name = value } else if key == "content" { content = value }
+            }
+            if let name, let content {
+                found[name, default: []].append(content.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        return found
+    }
+
+    /// The character references an attribute value can carry.
+    static func decodeEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        let named = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": "\u{00A0}"]
+        guard let reference = try? NSRegularExpression(pattern: #"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);"#) else { return text }
+        var result = ""
+        var last = text.startIndex
+        for match in reference.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let whole = Range(match.range, in: text), let body = Range(match.range(at: 1), in: text) else { continue }
+            result += text[last..<whole.lowerBound]
+            let name = String(text[body])
+            var replacement: String?
+            if name.hasPrefix("#x") || name.hasPrefix("#X") {
+                replacement = UInt32(name.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+            } else if name.hasPrefix("#") {
+                replacement = UInt32(name.dropFirst()).flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+            } else {
+                replacement = named[name]
+            }
+            result += replacement ?? String(text[whole])
+            last = whole.upperBound
+        }
+        return result + text[last...]
+    }
+}
+
 /// A task group result tagged with its position, so bounded-concurrency
 /// matching still yields entries in Spotify's own order.
 private struct IndexedEntry: Sendable {

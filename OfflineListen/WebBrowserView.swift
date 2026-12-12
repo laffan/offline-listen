@@ -4,6 +4,12 @@ import WebKit
 
 // MARK: - The browser
 
+/// How a site is asked for: as Safari on a Mac asks for it, or as this
+/// device's Safari does.
+enum BrowserSiteMode: String {
+    case desktop, mobile
+}
+
 /// The Search tab's built-in browser (the globe, before **Map**): a web view
 /// that opens on Spotify's web player and keeps its sign-ins, watched by the
 /// Safari extension's own content scripts, with the extension popup's lists
@@ -14,6 +20,16 @@ import WebKit
 /// non-persistent store would forget them on quit). The pages are watched
 /// from their own JavaScript world (`WKContentWorld`), as an extension's
 /// content scripts are, so nothing the page runs can see or tamper with them.
+///
+/// **Desktop sites.** Spotify picks its page by user agent on the server: a
+/// Mac's Safari gets the full web player, anything else — an iPhone, an iPad,
+/// and a Mac user agent that says "Mobile" or leaves out Safari's version —
+/// gets the cut-down mobile page that sends you to the app. So every site is
+/// loaded either as a Mac or as this device, with the user agent spelled out
+/// (`customUserAgent`) rather than left to WebKit, which on an iPad has also
+/// sent Spotify an iPhone's. Spotify defaults to desktop everywhere, other
+/// sites to what Safari would do (desktop on an iPad, mobile on an iPhone),
+/// and the house menu switches the site you're on, remembered per site.
 ///
 /// The model outlives the view: it is owned by the Search screen, and the web
 /// view is created on first use and moved into whichever container is on
@@ -26,16 +42,25 @@ final class WebBrowserModel: NSObject, ObservableObject {
     static let youTube = URL(string: "https://m.youtube.com/")!
     static let youTubeMusic = URL(string: "https://music.youtube.com/")!
 
-    @Published private(set) var url: URL?
+    @Published private(set) var url: URL? {
+        didSet { pageLink = BrowserLink(url) }
+    }
+    /// The track or video the page is about, when it's one — what the
+    /// toolbar's **+** downloads.
+    @Published private(set) var pageLink: BrowserLink?
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
     @Published private(set) var isLoading = false
     @Published private(set) var progress: Double = 0
+    /// Sites switched away from their default, by site (`site(of:)`).
+    @Published private var siteModes: [String: String]
 
     /// A page played a track long enough to count (`content-*.js`).
     var onPlayed: ((BrowserPlayedTrack) -> Void)?
     /// A page's audio or video started playing.
     var onMediaStarted: (() -> Void)?
+    /// The **+** beside a Spotify tracklist row was tapped.
+    var onAddFromPage: ((BrowserPageTrack) -> Void)?
 
     private nonisolated static let messageName = "offlineListen"
     private static let world = WKContentWorld.world(name: "OfflineListen")
@@ -44,15 +69,24 @@ final class WebBrowserModel: NSObject, ObservableObject {
     private static let watchedHosts: Set<String> = [
         "open.spotify.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"
     ]
+    private static let siteModesKey = "browserSiteModes"
 
     private var created: WKWebView?
     private var observations: [NSKeyValueObservation] = []
+    /// What the in-page **+** buttons last heard, sent again to each new page.
+    private var pageStates = "{}"
+
+    override init() {
+        siteModes = UserDefaults.standard.dictionary(forKey: Self.siteModesKey) as? [String: String] ?? [:]
+        super.init()
+    }
 
     /// The web view, made the first time something asks for it.
     var webView: WKWebView {
         if let created { return created }
         let view = makeWebView()
         created = view
+        view.customUserAgent = userAgent(for: Self.home)
         view.load(URLRequest(url: Self.home))
         return view
     }
@@ -65,10 +99,6 @@ final class WebBrowserModel: NSObject, ObservableObject {
         configuration.allowsInlineMediaPlayback = true
         // A player moving on to its next track starts it without a tap.
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        // A plain web view leaves "Safari" out of its user agent, and some
-        // sites take that to mean an unsupported browser. Other iOS browsers
-        // (Chrome, Firefox) end theirs the same way.
-        configuration.applicationNameForUserAgent = "Mobile/15E148 Safari/604.1"
 
         let controller = configuration.userContentController
         controller.addUserScript(WKUserScript(source: Self.pageScript, injectionTime: .atDocumentEnd,
@@ -103,8 +133,13 @@ final class WebBrowserModel: NSObject, ObservableObject {
 
     // MARK: Navigation
 
+    /// Loads a page as its site wants to be asked for: the user agent goes
+    /// on before the request does, so the first answer is already the right
+    /// page.
     func load(_ url: URL) {
-        webView.load(URLRequest(url: url))
+        let view = webView
+        view.customUserAgent = userAgent(for: url)
+        view.load(URLRequest(url: url))
     }
 
     /// The address field: a web address goes there, anything else is
@@ -149,6 +184,115 @@ final class WebBrowserModel: NSObject, ObservableObject {
 
     var isSecure: Bool { url?.scheme == "https" }
 
+    // MARK: Desktop and mobile sites
+
+    /// What a site is keyed by: its registrable domain, near enough — the
+    /// last two labels, or three under a country's second level
+    /// (`bbc.co.uk`). So `open.spotify.com` and `accounts.spotify.com` are
+    /// one site, and so are `m.youtube.com` and `www.youtube.com`.
+    nonisolated static func site(of host: String) -> String {
+        let labels = host.lowercased().split(separator: ".")
+        guard labels.count > 2 else { return labels.joined(separator: ".") }
+        let top = labels[labels.count - 1], second = labels[labels.count - 2]
+        let keep = top.count == 2 && second.count <= 3 ? 3 : 2
+        return labels.suffix(keep).joined(separator: ".")
+    }
+
+    /// A site's own default: Spotify's full web player wants a Mac;
+    /// everything else gets what Safari would ask for on this device.
+    static func defaultMode(forSite site: String) -> BrowserSiteMode {
+        site == "spotify.com" ? .desktop : deviceMode
+    }
+
+    private static var deviceMode: BrowserSiteMode {
+        UIDevice.current.userInterfaceIdiom == .pad ? .desktop : .mobile
+    }
+
+    func siteMode(for url: URL?) -> BrowserSiteMode {
+        guard let host = url?.host else { return Self.deviceMode }
+        let site = Self.site(of: host)
+        return siteModes[site].flatMap(BrowserSiteMode.init(rawValue:)) ?? Self.defaultMode(forSite: site)
+    }
+
+    /// How the page on screen was asked for.
+    var pageMode: BrowserSiteMode { siteMode(for: url) }
+
+    /// Whether the house menu offers a switch: there's a web page to switch.
+    var canSwitchSiteMode: Bool {
+        guard let scheme = url?.scheme?.lowercased() else { return false }
+        return (scheme == "http" || scheme == "https") && url?.host != nil
+    }
+
+    /// Asks for the site on screen the other way from now on, and reloads it
+    /// that way. Choosing a site's own default forgets the choice.
+    func setSiteMode(_ mode: BrowserSiteMode) {
+        guard let url, let host = url.host else { return }
+        let site = Self.site(of: host)
+        siteModes[site] = mode == Self.defaultMode(forSite: site) ? nil : mode.rawValue
+        UserDefaults.standard.set(siteModes, forKey: Self.siteModesKey)
+        appLog("Browser: asking for \(site) as \(mode == .desktop ? "a desktop" : "a mobile") site.", category: "Browser")
+        load(url)
+    }
+
+    private func userAgent(for url: URL?) -> String {
+        Self.userAgent(for: siteMode(for: url))
+    }
+
+    /// Safari's own user agents, with this system's version. Desktop is what
+    /// Safari on a Mac sends (a Mac's system version is frozen at 10_15_7 in
+    /// it); Spotify's server wants exactly that shape — "Version/… Safari/…"
+    /// and no "Mobile" — before it serves the full web player.
+    static func userAgent(for mode: BrowserSiteMode) -> String {
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        let version = "\(system.majorVersion).\(system.minorVersion)"
+        switch mode {
+        case .desktop:
+            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(version) Safari/605.1.15"
+        case .mobile:
+            let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad; CPU OS" : "iPhone; CPU iPhone OS"
+            let os = "\(system.majorVersion)_\(system.minorVersion)" + (system.patchVersion > 0 ? "_\(system.patchVersion)" : "")
+            return "Mozilla/5.0 (\(device) \(os) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(version) Mobile/15E148 Safari/604.1"
+        }
+    }
+
+    // MARK: The page's track
+
+    /// The track or video on screen, named as well as the page can: for the
+    /// toolbar's **+**. Nil when the page isn't one.
+    func currentPageTrack() async -> BrowserPageTrack? {
+        guard let link = pageLink else { return nil }
+        var named: [String: Any] = [:]
+        // Always an object back: WebKit's Swift wrappers have trapped on a
+        // script that answers nothing.
+        if let view = created,
+           let answer = try? await view.callAsyncJavaScript(
+               "return (globalThis.offlineListenPageTrack && globalThis.offlineListenPageTrack()) || {};",
+               arguments: [:], in: nil, contentWorld: Self.world) as? [String: Any] {
+            named = answer
+        }
+        // The page may have moved on while it was asked.
+        guard pageLink == link else { return nil }
+        return BrowserPageTrack(link: link,
+                                title: named["title"] as? String ?? "",
+                                artist: named["artist"] as? String ?? "",
+                                duration: browserDuration(named["duration"]))
+    }
+
+    /// Tells the **+** buttons drawn into a Spotify page how each link's
+    /// download stands, now and on every page after.
+    func showStates(_ states: [String: SharedItemState]) {
+        let plain = states.mapValues(\.rawValue)
+        guard let data = try? JSONSerialization.data(withJSONObject: plain),
+              let json = String(data: data, encoding: .utf8) else { return }
+        pageStates = json
+        sendStates()
+    }
+
+    private func sendStates() {
+        created?.evaluateJavaScript("globalThis.offlineListenStates && globalThis.offlineListenStates(\(pageStates));",
+                                    in: nil, in: Self.world, completionHandler: nil)
+    }
+
     // MARK: Page messages
 
     fileprivate func receive(_ body: [String: Any], fromHost host: String, mainFrame: Bool) {
@@ -159,6 +303,13 @@ final class WebBrowserModel: NSObject, ObservableObject {
                   let track = body["track"] as? [String: Any],
                   let played = BrowserPlayedTrack(message: track) else { return }
             onPlayed?(played)
+        case "add":
+            // Only Spotify's own page draws these.
+            guard host == "open.spotify.com",
+                  let track = body["track"] as? [String: Any],
+                  let offered = BrowserPageTrack(message: track),
+                  offered.link.source == "spotify" else { return }
+            onAddFromPage?(offered)
         case "mediaStarted":
             onMediaStarted?()
         default:
@@ -170,7 +321,9 @@ final class WebBrowserModel: NSObject, ObservableObject {
     /// stand-in for the one extension API the content scripts use
     /// (`browser.runtime.sendMessage`), a watch for media starting, and —
     /// on Spotify and YouTube only — the Safari extension's content scripts
-    /// themselves, bundled from `offline-listen-extension/` unchanged.
+    /// themselves, bundled from `offline-listen-extension/` unchanged, then
+    /// the browser's own additions: what the toolbar's **+** asks the page,
+    /// and the **+** beside each row of a Spotify tracklist.
     private nonisolated static let pageScript: String = {
         let bridge = """
         (() => {
@@ -213,6 +366,7 @@ final class WebBrowserModel: NSObject, ObservableObject {
         if (/^(www|m|music)\\.youtube\\.com$/.test(location.hostname)) {
         \(bundledScript("content-youtube"))
         }
+        \(bundledScript("browser-page"))
         """
     }()
 
@@ -252,11 +406,47 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 extension WebBrowserModel: WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
         // A link into another app (spotify:, youtube:, itms-apps:) would leave
         // for that app; the page stays put instead.
-        let scheme = navigationAction.request.url?.scheme?.lowercased() ?? "about"
-        decisionHandler(["http", "https", "about", "blob", "data"].contains(scheme) ? .allow : .cancel)
+        let url = navigationAction.request.url
+        let scheme = url?.scheme?.lowercased() ?? "about"
+        guard ["http", "https", "about", "blob", "data"].contains(scheme) else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        guard scheme == "http" || scheme == "https", navigationAction.targetFrame?.isMainFrame == true else {
+            decisionHandler(.allow, preferences)
+            return
+        }
+
+        // A page of the site's own kind: desktop or mobile layout, and the
+        // user agent to match.
+        let mode = siteMode(for: url)
+        preferences.preferredContentMode = mode == .desktop ? .desktop : .mobile
+        let agent = Self.userAgent(for: mode)
+        if webView.customUserAgent != agent {
+            webView.customUserAgent = agent
+            // The request on its way out was made with the old user agent,
+            // and a new one set now only reaches the next request
+            // (bugs.webkit.org/show_bug.cgi?id=313542) — while Spotify's
+            // server picks its page by exactly that header. So a plain page
+            // load starts over with the right one. A form's POST or a step
+            // back in history goes ahead as it is: it can't be repeated
+            // safely, and the next page is asked for properly anyway.
+            let method = navigationAction.request.httpMethod?.uppercased() ?? "GET"
+            if method == "GET", navigationAction.navigationType != .backForward {
+                decisionHandler(.cancel, preferences)
+                webView.load(navigationAction.request)
+                return
+            }
+        }
+        decisionHandler(.allow, preferences)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        sendStates()
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -271,7 +461,7 @@ extension WebBrowserModel: WKUIDelegate {
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            load(url)
         }
         return nil
     }
@@ -313,6 +503,7 @@ struct WebBrowserView: View {
     @ObservedObject var previewPlayer: ENPreviewPlayer
 
     @EnvironmentObject private var lists: BrowserListStore
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var playback: PlaybackManager
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.miniPlayerHeight) private var miniPlayerHeight
@@ -358,10 +549,18 @@ struct WebBrowserView: View {
         .onAppear {
             address = model.displayHost
             model.onPlayed = { [weak lists = lists] track in lists?.recordPlay(track) }
+            model.onAddFromPage = { [weak lists = lists, weak downloads = downloads] track in
+                guard let lists, let downloads else { return }
+                lists.add(track, mode: .audio, using: downloads)
+            }
             model.onMediaStarted = { [weak playback = playback, weak previewPlayer = previewPlayer] in
                 if let playback, playback.isPlaying { playback.togglePlayPause() }
                 previewPlayer?.stop()
             }
+        }
+        // The publisher speaks before the list changes, with the new list.
+        .onReceive(lists.$additions) { additions in
+            model.showStates(BrowserListStore.states(of: additions))
         }
         .onChange(of: model.url) { _ in
             if !addressFocused { address = model.displayHost }
@@ -374,6 +573,55 @@ struct WebBrowserView: View {
         }
         .onChange(of: previewPlayer.isPlaying) { playing in
             if playing { model.pauseMedia() }
+        }
+    }
+
+    // MARK: The toolbar's +
+
+    /// **+** beside the house: downloads the track or video the page is
+    /// about — straight away for a Spotify track, with an Audio / Video menu
+    /// for YouTube. Greyed out on any other page, and once the page's link
+    /// has been added (it then shows how that's going).
+    @ViewBuilder
+    private var addButton: some View {
+        let link = model.pageLink
+        let remaining = link.map { lists.remainingModes(for: $0) } ?? []
+        let symbol = addSymbol(link: link, remaining: remaining)
+        if let link, link.modes.count > 1 {
+            Menu {
+                ForEach(link.modes) { mode in
+                    Button { addPage(mode) } label: {
+                        Label(mode.displayName, systemImage: mode.icon)
+                    }
+                    .disabled(!remaining.contains(mode))
+                }
+            } label: {
+                Image(systemName: symbol)
+            }
+            .disabled(remaining.isEmpty)
+            .accessibilityLabel("Download this video")
+        } else {
+            Button { addPage(.audio) } label: {
+                Image(systemName: symbol)
+            }
+            .disabled(remaining.isEmpty)
+            .accessibilityLabel(link == nil ? "Nothing to download on this page" : "Download this track")
+        }
+    }
+
+    private func addSymbol(link: BrowserLink?, remaining: [DownloadMode]) -> String {
+        guard let link, remaining.isEmpty else { return "plus.circle" }
+        switch lists.additions(for: link.url).first?.state {
+        case .downloaded: return "checkmark.circle"
+        case .queued, .downloading: return "arrow.down.circle"
+        default: return "plus.circle"
+        }
+    }
+
+    private func addPage(_ mode: DownloadMode) {
+        Task {
+            guard let track = await model.currentPageTrack() else { return }
+            lists.add(track, mode: mode, using: downloads)
         }
     }
 
@@ -435,10 +683,24 @@ struct WebBrowserView: View {
                 Button { model.load(WebBrowserModel.youTubeMusic) } label: {
                     Label("YouTube Music", systemImage: "music.note.tv")
                 }
+                if model.canSwitchSiteMode {
+                    Divider()
+                    if model.pageMode == .desktop {
+                        Button { model.setSiteMode(.mobile) } label: {
+                            Label("Request Mobile Website", systemImage: "iphone")
+                        }
+                    } else {
+                        Button { model.setSiteMode(.desktop) } label: {
+                            Label("Request Desktop Website", systemImage: "desktopcomputer")
+                        }
+                    }
+                }
             } label: {
                 Image(systemName: "house")
             }
             .accessibilityLabel("Go to")
+
+            addButton
 
             Button {
                 withAnimation { showsSidebar.toggle() }

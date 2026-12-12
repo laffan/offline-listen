@@ -17,7 +17,17 @@ their discography to preview or download songs and whole albums. Map, List,
 Scan and History modes, plus Find for genres, artists or Spotify.
 On iPhone and iPad a **globe** comes before Map: a web browser that opens on
 Spotify's web player (house button: Spotify, YouTube, YouTube Music) and keeps
-you signed in between launches. The sidebar button opens three lists:
+you signed in between launches. Spotify is asked for as a Mac would ask, so it
+serves its full desktop web player rather than the mobile page that sends you
+to the app; the house menu's **Request Mobile Website** / **Request Desktop
+Website** switches the site you're on, and the choice is remembered per site.
+Other sites get what Safari would show on the device.
+The **+** beside the house downloads the page you're on when it's a Spotify
+track or a YouTube video (greyed out on any other page; YouTube asks audio or
+video), and every row of a Spotify tracklist (playlists, albums and the like)
+gets its own **+** beside its **…** button, which turns into a check once the
+track has downloaded.
+The sidebar button opens three lists:
 **Listened** — anything played there for more than a few seconds, with a
 **+** beside each track that downloads it straight away (YouTube's **+** asks
 audio or video; videos take the best quality on offer without asking) —
@@ -25,10 +35,14 @@ audio or video; videos take the best quality on offer without asking) —
 the Mac's Safari extension keeps, with its own Download Shared List button. Starting the app's player or
 a preview pauses the page, and the page starting pauses them. Signing in with
 Google (and so to YouTube) may be refused: Google doesn't allow sign-in inside
-apps' built-in browsers.
+apps' built-in browsers. Switching a site between desktop and mobile can sign
+you out of it.
 
 **Download** — paste a link (YouTube, Vimeo, SoundCloud and anything else
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
+A single Spotify track downloads without Spotify credentials (its name and
+length are read from the track's public page); albums, playlists and artists
+need them.
 Choose audio or video. Every video you start asks which resolution — a pasted
 link (several links ask one after another), a search result, Convert to Video,
 Find Alternative, a restart — and only a choice downloads: Cancel or swipe the

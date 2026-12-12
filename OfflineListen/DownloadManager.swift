@@ -58,6 +58,12 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// the finished track or talk the AI organizer out of its go at it.
     let queuedTitle: String?
     let queuedArtist: String?
+    /// The track's length as the page that queued it showed it, in seconds —
+    /// carried by a Spotify link from the built-in browser (or a Shared
+    /// Download List that recorded one) for `pageTrack(id:)`. Live jobs only:
+    /// a row restored from history has none, and its match simply skips the
+    /// length check.
+    let queuedDuration: TimeInterval?
     /// The list item this job is downloading, when it came from one
     /// (`enqueueShared`): the **Shared Download List**, or — for an id
     /// starting `browser:` — the built-in browser's Added list. Carried
@@ -104,9 +110,11 @@ final class DownloadJob: ObservableObject, Identifiable {
          knownTitle: String? = nil, knownArtist: String? = nil,
          albumTitle: String? = nil,
          queuedTitle: String? = nil, queuedArtist: String? = nil,
+         queuedDuration: TimeInterval? = nil,
          quality: VideoQuality = .best,
          sharedItemID: String? = nil) {
         self.url = url
+        self.queuedDuration = queuedDuration.flatMap { $0 > 0 ? $0 : nil }
         self.mode = mode
         self.quality = quality
         self.sharedItemID = sharedItemID
@@ -155,6 +163,28 @@ final class DownloadJob: ObservableObject, Identifiable {
         case .shortLink: return "Spotify link"
         case .unsupported: return "Spotify link"
         }
+    }
+
+    /// The Spotify track `id` as the page that queued it named it. A link from
+    /// the built-in browser or the Shared Download List arrives with the
+    /// title and artists the web player showed (and, from the browser, the
+    /// length), which is all `SpotifyResolver.youTubeURL(for:)` searches by
+    /// once there's no ISRC — so with no Spotify credentials saved and the
+    /// track's own page not answering (`SpotifyTrackPage`), that's how such
+    /// a link is still matched to YouTube.
+    ///
+    /// Nil for a job that came with no naming (a pasted link), or whose only
+    /// naming is the placeholder a row restored from history carries. The
+    /// artists stay one string, as the page joined them: a name can hold a
+    /// comma ("Tyler, The Creator"), and the search takes them all anyway.
+    func pageTrack(id: String) -> SpotifyTrack? {
+        guard sharedItemID != nil, let title = queuedTitle else { return nil }
+        let placeholders = ["track", "album", "playlist", "artist", "link"].map { "Spotify \($0)" }
+        guard !placeholders.contains(title) else { return nil }
+        let artists = queuedArtist.map { [$0] } ?? []
+        return SpotifyTrack(id: id, name: title, artists: artists, albumName: "",
+                            durationMS: Int(((queuedDuration ?? 0) * 1000).rounded()),
+                            isrc: nil, trackNumber: nil, albumImageURL: artworkURL)
     }
 
     enum State: Equatable {
@@ -1278,6 +1308,7 @@ final class DownloadManager: ObservableObject {
                 let job = DownloadJob(url: url, mode: item.downloadMode, isPlaylist: true,
                                       spotifyRef: ref,
                                       queuedTitle: item.title, queuedArtist: item.artist,
+                                      queuedDuration: item.duration,
                                       sharedItemID: item.id)
                 watchShared(job)
                 return job
@@ -1350,11 +1381,15 @@ final class DownloadManager: ObservableObject {
     /// an album/playlist/artist goes through the same selection popup and
     /// folder flow a YouTube playlist does.
     func enqueueSpotify(ref: SpotifyRef, urlString: String, mode: DownloadMode,
+                        queuedTitle: String? = nil, queuedArtist: String? = nil,
+                        queuedDuration: TimeInterval? = nil,
                         sharedItemID: String? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         // Collections get the playlist row treatment; a single track expands
         // into exactly one download but is still a resolver job, not a file.
         let job = DownloadJob(url: trimmed, mode: mode, isPlaylist: true, spotifyRef: ref,
+                              queuedTitle: queuedTitle, queuedArtist: queuedArtist,
+                              queuedDuration: queuedDuration,
                               sharedItemID: sharedItemID)
         watchShared(job)
         jobs.insert(job, at: 0)
@@ -1415,6 +1450,7 @@ final class DownloadManager: ObservableObject {
         // on its own as a bare URL.
         let queuedTitle = job.queuedTitle
         let queuedArtist = job.queuedArtist
+        let queuedDuration = job.queuedDuration
         let albumTitle = job.albumTitle
         // A shared-list item stays one, so the list hears how the retry went.
         let sharedItemID = job.sharedItemID
@@ -1423,7 +1459,11 @@ final class DownloadManager: ObservableObject {
         // Re-read the reference from the URL rather than trusting the job's:
         // a row restored from history carries no live `spotifyRef`.
         if let ref = SpotifyRef.parse(url) {
-            enqueueSpotify(ref: ref, urlString: url, mode: mode, sharedItemID: sharedItemID)
+            // The page's naming rides along: it's what a list item without
+            // Spotify credentials is matched by (`DownloadJob.pageTrack`).
+            enqueueSpotify(ref: ref, urlString: url, mode: mode,
+                           queuedTitle: queuedTitle, queuedArtist: queuedArtist,
+                           queuedDuration: queuedDuration, sharedItemID: sharedItemID)
         } else if wasPlaylist {
             enqueuePlaylist(urlString: url, mode: mode)
         } else {
@@ -1931,6 +1971,11 @@ final class DownloadManager: ObservableObject {
     /// before the yt-dlp module has ever been fetched. Only the per-track
     /// *downloads* it spawns go through the normal extractor.
     ///
+    /// With no Spotify credentials saved, a single track is read from its
+    /// public page instead (`SpotifyTrackPage`), or failing that by the name
+    /// the list it came from gave it (`DownloadJob.pageTrack`); a collection
+    /// needs the API.
+    ///
     /// A single track enqueues one ordinary download and shows no popup; an
     /// album, playlist or artist reuses the playlist machinery wholesale —
     /// selection popup, `folder(named:fallback:)`, one child job per pick.
@@ -1938,13 +1983,10 @@ final class DownloadManager: ObservableObject {
         job.state = .extracting
         defer { job.progressNote = nil }
 
-        guard let client = spotifySettings?.client else {
-            job.state = .failed(SpotifyError.notConfigured.localizedDescription)
-            appLog("A Spotify link was pasted but no credentials are saved — add them in Settings ▸ Spotify.",
-                   level: .error, category: "Queue")
-            persistHistory()
-            return
-        }
+        // Without credentials a single track still goes on, read from its
+        // public page (`SpotifyTrackPage`); an album, playlist or artist
+        // stops once the link says which it is.
+        let client = spotifySettings?.client
 
         do {
             let (kind, id) = try await ref.resolved()
@@ -1955,7 +1997,22 @@ final class DownloadManager: ObservableObject {
             }
 
             if kind == .track {
-                let track = try await client.track(id: id)
+                let track: SpotifyTrack
+                if let client {
+                    track = try await client.track(id: id)
+                } else if let read = await SpotifyTrackPage.track(id: id) {
+                    track = read
+                    appLog("No Spotify credentials — read \"\(read.displayTitle)\" from the track's page.",
+                           category: "Queue")
+                } else if let named = job.pageTrack(id: id) {
+                    // The page didn't answer; the name the web player showed
+                    // when the item was added is the next best thing.
+                    track = named
+                    appLog("No Spotify credentials — matching \"\(named.displayTitle)\" by the name the web player showed.",
+                           category: "Queue")
+                } else {
+                    throw SpotifyError.trackPageUnreadable
+                }
                 job.title = track.displayTitle
                 job.artist = track.primaryArtist.isEmpty ? nil : track.primaryArtist
                 try Task.checkCancellation()
@@ -1971,6 +2028,7 @@ final class DownloadManager: ObservableObject {
                 return
             }
 
+            guard let client else { throw SpotifyError.collectionNeedsCredentials(kind.rawValue) }
             let collection = try await client.collection(kind: kind, id: id)
             job.title = collection.name
             guard !collection.tracks.isEmpty else { throw SpotifyError.noMatches(collection.name) }

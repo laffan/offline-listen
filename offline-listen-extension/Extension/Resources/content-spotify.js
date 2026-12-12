@@ -10,7 +10,8 @@
 //    either a /track/<id> path or a spotify:track:<id> in its query (the
 //    title link opens the album with the track highlighted);
 //  - title and artist: the now-playing bar's own links, else the Media
-//    Session's metadata, else the text of the link the id came from.
+//    Session's metadata, else the text of the link the id came from;
+//  - length: the playback bar's duration ("2:43"), when it shows one.
 //
 // A track whose id can't be found is still recorded, without a link, so the
 // popup can say so rather than the track silently never appearing.
@@ -80,7 +81,9 @@
         if (!title && meta) title = clean(meta.title);
         if (!title && link) title = clean(link.element.textContent);
         if (!artist && meta) artist = clean(meta.artist);
-        return { title, artist };
+        const length = document.querySelector('[data-testid="playback-duration"]');
+        const duration = clean(length && length.textContent);
+        return { title, artist, duration: /^\d{1,2}(:\d{2}){1,2}$/.test(duration) ? duration : null };
     }
 
     function send(track) {
@@ -96,7 +99,7 @@
         const bar = nowPlayingBar();
         const link = trackLink(bar);
         const id = link ? link.id : null;
-        const { title, artist } = details(bar, link);
+        const { title, artist, duration } = details(bar, link);
         if (!title) return;
         const key = id ? "spotify:" + id : "spotify-title:" + (title + "|" + artist).toLowerCase();
         const now = Date.now();
@@ -111,7 +114,8 @@
             key,
             url: id ? "https://open.spotify.com/track/" + id : null,
             title,
-            artist
+            artist,
+            duration
         });
     }
 

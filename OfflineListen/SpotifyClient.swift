@@ -18,6 +18,12 @@ enum SpotifyError: LocalizedError {
     case badReference(String)
     /// Metadata resolved, but nothing survived the YouTube matching.
     case noMatches(String)
+    /// An album, playlist or artist link with no credentials saved: only a
+    /// single track can be read without them (`SpotifyTrackPage`).
+    case collectionNeedsCredentials(String)
+    /// A track link with no credentials saved, whose public page didn't say
+    /// what the track is.
+    case trackPageUnreadable
     /// Spotify answered 429. The first value names *what kind of read* it
     /// refused when the block is specific to one (see `SpotifyEndpoint`);
     /// the second is how long the app will hold off for.
@@ -43,6 +49,10 @@ enum SpotifyError: LocalizedError {
             return message
         case .noMatches(let name):
             return "No YouTube matches found for \"\(name)\"."
+        case .collectionNeedsCredentials(let kind):
+            return "Downloading a Spotify \(kind) needs Spotify credentials — add them in Settings. A single track's link works without them."
+        case .trackPageUnreadable:
+            return "Couldn't read this track from its Spotify page. Add Spotify credentials in Settings and it's looked up through Spotify's API instead."
         case .rateLimited(let what, let wait):
             guard let what else {
                 return "Rate limited by Spotify — try again in \(Self.phrase(forWait: wait))."

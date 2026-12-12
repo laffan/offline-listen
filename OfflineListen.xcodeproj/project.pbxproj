@@ -74,6 +74,7 @@
 		1B0000000000000000008B02 /* WebBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000008B02 /* WebBrowserView.swift */; };
 		1B0000000000000000008B03 /* content-spotify.js in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000008B03 /* content-spotify.js */; };
 		1B0000000000000000008B04 /* content-youtube.js in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000008B04 /* content-youtube.js */; };
+		1B0000000000000000008B05 /* browser-page.js in Resources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000008B05 /* browser-page.js */; };
 		3B00000000000000000000A1 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A1 /* ShareViewController.swift */; };
 		3B00000000000000000000A2 /* SharedInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A5 /* SharedInbox.swift */; };
 		3B00000000000000000000A3 /* SharedInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A00000000000000000000A5 /* SharedInbox.swift */; };
@@ -225,6 +226,7 @@
 		1A0000000000000000008B02 /* WebBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebBrowserView.swift; sourceTree = "<group>"; };
 		1A0000000000000000008B03 /* content-spotify.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "content-spotify.js"; path = "offline-listen-extension/Extension/Resources/content-spotify.js"; sourceTree = SOURCE_ROOT; };
 		1A0000000000000000008B04 /* content-youtube.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "content-youtube.js"; path = "offline-listen-extension/Extension/Resources/content-youtube.js"; sourceTree = SOURCE_ROOT; };
+		1A0000000000000000008B05 /* browser-page.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = "browser-page.js"; sourceTree = "<group>"; };
 		3A00000000000000000000A1 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		3A00000000000000000000A2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		3A00000000000000000000A3 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
@@ -380,6 +382,7 @@
 				1A0000000000000000004E04 /* EveryNoiseData */,
 				1A0000000000000000008B03 /* content-spotify.js */,
 				1A0000000000000000008B04 /* content-youtube.js */,
+				1A0000000000000000008B05 /* browser-page.js */,
 				1A00000000000000000000AC /* Assets.xcassets */,
 				1A00000000000000000000AD /* Info.plist */,
 				1A0000000000000000005F04 /* Info-macOS.plist */,
@@ -583,6 +586,7 @@
 				1B0000000000000000004E04 /* EveryNoiseData in Resources */,
 				1B0000000000000000008B03 /* content-spotify.js in Resources */,
 				1B0000000000000000008B04 /* content-youtube.js in Resources */,
+				1B0000000000000000008B05 /* browser-page.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
