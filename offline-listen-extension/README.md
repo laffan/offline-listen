@@ -31,6 +31,11 @@ Then:
 - **+** beside a Spotify track adds it to the list (as audio — Spotify has no
   video). **+** beside a YouTube video opens a little chooser: the note for
   audio, the film for video. Both can be on the list at once.
+- A track's title (under either tab) goes back to its page: a click takes the
+  current tab there and closes the popup; a ⌘-click, or a middle click, opens
+  it in a new tab behind the current one (⌘⇧-click brings it to the front) and
+  leaves the popup open. Neither needs the `tabs` permission, which only
+  guards reading a tab's address.
 - The **Shared List** tab shows everything on the list with what Offline
   Listen has done with it: *On the list* (not picked up yet), *Queued*,
   *Downloading*, *Downloaded*, *Failed* (with the reason) or *Cancelled*. The
@@ -147,7 +152,10 @@ content scripts, run against hand-made copies of the YouTube, YouTube Music
 and Spotify now-playing markup in jsdom, record after five seconds of play and
 not during ads, while paused or for shorter plays; the popup and background
 script, run together with a stand-in for the native handler, add, show
-statuses and remove as described above; `SharedListFile.swift` and
+statuses and remove as described above, and the title links call
+`tabs.update` / `tabs.create` as described (against a stand-in `tabs` API —
+whether Safari honours `tabs.update` on any page without a host permission
+is unverified); `SharedListFile.swift` and
 `SharedFolderSettings.swift` compile and round-trip the files with the app's
 `SharedDownloadList.swift` under Swift on Linux (with the Apple-only calls
 stubbed). The handler, the app's window and the Xcode project have only been

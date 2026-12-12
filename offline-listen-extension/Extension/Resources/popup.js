@@ -1,6 +1,8 @@
 // The toolbar popup: what you've listened to, each with a + that puts it on
 // the Shared Download List, and the list itself with what Offline Listen has
-// done with each item (read from the status file the app writes).
+// done with each item (read from the status file the app writes). A row's
+// title goes back to its page: a click in the current tab, a ⌘-click (or a
+// middle click) in a new one.
 
 const SOURCES_MODES = {
     spotify: ["audio"],
@@ -141,6 +143,28 @@ async function openApp() {
     window.close();
 }
 
+// Takes the current tab to a track's page, or opens the page in a new tab.
+// A new tab opens behind, as a ⌘-click on a link does in Safari (⇧ brings
+// it to the front), and the popup stays open for the next one. Neither call
+// needs the "tabs" permission: that only guards reading a tab's address.
+async function openPage(url, inNewTab, toFront) {
+    try {
+        if (inNewTab) {
+            await browser.tabs.create({ url, active: toFront });
+            return;
+        }
+        const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+        if (tab && tab.id !== undefined) {
+            await browser.tabs.update(tab.id, { url });
+        } else {
+            await browser.tabs.create({ url });
+        }
+        window.close();
+    } catch (error) {
+        window.open(url, "_blank");
+    }
+}
+
 // MARK: Rendering
 
 function renderFolder() {
@@ -172,6 +196,27 @@ function renderFolder() {
         box.classList.add("error");
         box.append(element("div", "", reply.error));
     }
+}
+
+// A row's title, as a link to the page it came from when there is one.
+function titleLink(text, url) {
+    if (!url) return element("div", "title", text);
+    const link = element("a", "title page", text);
+    link.href = url;
+    link.title = `${url}\nClick to open here · ⌘-click for a new tab`;
+    link.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openPage(url, event.metaKey || event.ctrlKey, event.shiftKey);
+    });
+    // A middle click, as on any link.
+    link.addEventListener("auxclick", (event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openPage(url, true, event.shiftKey);
+    });
+    return link;
 }
 
 function statusChip(item) {
@@ -208,7 +253,7 @@ function historyRow(entry) {
     row.append(icon(entry.source === "spotify" ? "spotify" : "youtube", "source"));
 
     const text = element("div", "text");
-    text.append(element("div", "title", entry.title));
+    text.append(titleLink(entry.title, entry.url));
     const when = relativeTime(entry.lastPlayed);
     text.append(element("div", "subtitle", [entry.artist, when].filter(Boolean).join(" · ")));
     row.append(text);
@@ -258,7 +303,7 @@ function listRow(item) {
     const status = statusOf(item);
     const text = element("div", "text");
     const named = (status.entry && status.entry.title) || item.title || item.url;
-    text.append(element("div", "title", named));
+    text.append(titleLink(named, item.url));
     let line;
     if (status.key === "failed") {
         line = `Failed${status.entry && status.entry.message ? `: ${status.entry.message}` : ""}`;

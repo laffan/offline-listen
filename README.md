@@ -87,7 +87,8 @@ List folder, and the log.
 - **Safari extension** (Mac, [offline-listen-extension/](offline-listen-extension/README.md))
   — keeps a history of what you play on the Spotify web player and YouTube,
   with a **+** beside each to put it on the **Shared Download List** (YouTube
-  asks audio or video). The list is a file in a cloud folder you choose; the
+  asks audio or video). Click a title to take the current tab back to its
+  page, or ⌘-click it to open the page in a new tab. The list is a file in a cloud folder you choose; the
   app downloads it with Download Shared List and reports back, so the
   extension can show what has and hasn't come down.
 
