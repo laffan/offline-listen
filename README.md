@@ -27,8 +27,14 @@ Out** / **Zoom In** change that in steps from 50% to 100%, remembered per site.
 The **+** beside the house downloads the page you're on when it's a Spotify
 track or a YouTube video (greyed out on any other page; YouTube asks audio or
 video), and every row of a Spotify tracklist (playlists, albums and the like)
-gets its own **+** beside its **…** button, which turns into a check once the
-track has downloaded.
+gets a red **Download Song** button beside its **…** button, which reads
+Queued, Downloading… and Downloaded as it goes. On a Spotify album page a red
+**Download Album** button sits in the header beside the play button: it finds
+every song on YouTube and files them into one album folder in the library,
+with the album's cover, as the Map's album download does, and shows how far it
+has got (Finding Songs 3/12, Downloading 5/12, Album Downloaded, or Retry 2
+Missing when some songs weren't found). Without Spotify credentials in
+Settings the album's songs are taken from the page itself.
 The sidebar button opens three lists:
 **Listened** — anything played there for more than a few seconds, with a
 **+** beside each track that downloads it straight away (YouTube's **+** asks

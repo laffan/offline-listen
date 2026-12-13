@@ -90,7 +90,9 @@ enum SpotifyResolver {
     private static func entry(for track: SpotifyTrack) async -> PlaylistEntry? {
         guard let url = await youTubeURL(for: track) else { return nil }
         return PlaylistEntry(title: track.displayTitle, url: url,
-                             artworkURL: track.albumImageURL)
+                             artworkURL: track.albumImageURL,
+                             trackName: track.name,
+                             trackArtist: track.primaryArtist.isEmpty ? nil : track.primaryArtist)
     }
 
     /// Finds the YouTube video for one Spotify track.

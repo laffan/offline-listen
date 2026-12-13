@@ -89,6 +89,10 @@ final class DownloadJob: ObservableObject, Identifiable {
     /// every way a job can end — finished, failed, cancelled from the queue,
     /// parked at launch — without each of those places knowing about it.
     var onStateChange: (@MainActor (DownloadJob) -> Void)?
+    /// The album this job files whole, when it came from the built-in
+    /// browser's **Download Album** (`enqueuePageAlbum`). Live jobs only; a
+    /// restart carries it over.
+    var pageAlbum: PageAlbumRequest?
     @Published var progress: Double = 0
     /// The library track produced by this job, once finished (for tap-to-play).
     @Published var trackID: UUID?
@@ -705,6 +709,11 @@ private struct DownloadRecord: Codable {
     /// so a download resumed after a relaunch still reports back to the list.
     /// Optional for older files.
     var sharedItemID: String?
+    /// A browser **Download Album** not yet filed (`DownloadJob.pageAlbum`):
+    /// the tracks its page listed, so one resumed or restarted after a
+    /// relaunch still goes without credentials. Left off finished rows.
+    /// Optional for older files.
+    var pageAlbum: PageAlbumRequest?
 }
 
 /// What `downloads.json` actually holds: the rows above plus the tracklist
@@ -747,6 +756,50 @@ struct AlbumDownloadProgress: Equatable {
     var isComplete: Bool { total > 0 && settled >= total }
 }
 
+/// How a Spotify album queued from the built-in browser's **Download Album**
+/// stands, for the button on its page (`DownloadManager.pageAlbums`).
+struct PageAlbumStatus: Equatable {
+    enum Phase: String {
+        case finding, downloading, downloaded, failed, cancelled
+    }
+    var phase: Phase
+    /// While finding, the tracks searched for so far; while downloading, the
+    /// tracks settled; once downloaded, the tracks that landed.
+    var done = 0
+    var total = 0
+    /// Tracks with no YouTube match, plus downloads that failed or were
+    /// cancelled — what tapping the button again tries for.
+    var missed = 0
+}
+
+/// A Spotify album as the built-in browser's album page offered it: its id,
+/// naming and cover, and the tracks the page listed, in album order — what
+/// the album is read as when there are no Spotify credentials, or the API
+/// can't read it.
+struct PageAlbumRequest: Codable {
+    let id: String
+    let name: String
+    let artist: String
+    let imageURL: String?
+    let tracks: [SpotifyTrack]
+
+    init(_ album: BrowserPageAlbum) {
+        id = album.id
+        name = album.title
+        artist = album.artist
+        imageURL = album.imageURL
+        tracks = album.tracks.enumerated().map { index, track in
+            SpotifyTrack(id: track.link.id, name: track.title,
+                         artists: track.artist.isEmpty ? [] : [track.artist],
+                         albumName: album.title,
+                         durationMS: Int(((track.duration ?? 0) * 1000).rounded()),
+                         isrc: nil, trackNumber: index + 1, albumImageURL: album.imageURL)
+        }
+    }
+
+    var url: String { "https://open.spotify.com/album/\(id)" }
+}
+
 /// Owns the download queue and runs up to `maxConcurrent` jobs at once:
 /// URL → extract (native / yt-dlp) → convert/save → add to library.
 /// Anything that enters the embedded Python interpreter is serialized
@@ -768,6 +821,17 @@ final class DownloadManager: ObservableObject {
     /// whenever the queue moves and republished only when the numbers actually
     /// change (see `AlbumDownloadProgress`).
     @Published private(set) var albumProgress: [UUID: AlbumDownloadProgress] = [:]
+    /// Spotify album id → how the browser's **Download Album** for it stands,
+    /// for the button on that album's page. In-memory, like the queue's
+    /// in-flight jobs.
+    @Published private(set) var pageAlbums: [String: PageAlbumStatus] = [:]
+    /// Spotify album id → the library folder its tracks were filed into, and
+    /// how many of its tracks found no match, once it got that far.
+    private var pageAlbumFolders: [String: UUID] = [:]
+    private var pageAlbumMisses: [String: Int] = [:]
+    /// Spotify album id → the job finding it now; an earlier run's job has no
+    /// say on the button.
+    private var pageAlbumJobs: [String: UUID] = [:]
     /// A resolved playlist waiting for the user to choose entries (drives the
     /// selection popup). Settable so the popup binding can clear it on dismiss.
     @Published var pendingPlaylist: PendingPlaylist?
@@ -910,6 +974,14 @@ final class DownloadManager: ObservableObject {
             // Watched from here on, not while its restored state was being
             // set: that was reported in the session that reached it.
             watchShared(job)
+            if let request = record.pageAlbum {
+                job.pageAlbum = request
+                if record.stateRaw == "pending" {
+                    job.onStateChange = { [weak self] job in self?.pageAlbumJobMoved(job) }
+                    pageAlbumJobs[request.id] = job.id
+                    pageAlbums[request.id] = PageAlbumStatus(phase: .finding, done: 0, total: request.tracks.count)
+                }
+            }
             return job
         }
         // A queue restored from disk comes back grouped, so the tally has to be
@@ -999,6 +1071,30 @@ final class DownloadManager: ObservableObject {
             built[id] = entry
         }
         if built != albumProgress { albumProgress = built }
+        refreshPageAlbums()
+    }
+
+    /// Carries each browser album's folder tally over to its button. An album
+    /// whose folder has nothing in the queue had nothing left to fetch: every
+    /// song was already there.
+    private func refreshPageAlbums() {
+        guard !pageAlbumFolders.isEmpty else { return }
+        var next = pageAlbums
+        for (albumID, folderID) in pageAlbumFolders {
+            let unmatched = pageAlbumMisses[albumID] ?? 0
+            guard let tally = albumProgress[folderID] else {
+                if next[albumID]?.phase != .downloaded {
+                    next[albumID] = PageAlbumStatus(phase: .downloaded, done: 0, total: 0, missed: unmatched)
+                }
+                continue
+            }
+            next[albumID] = tally.isComplete
+                ? PageAlbumStatus(phase: .downloaded, done: tally.finished,
+                                  total: tally.total + unmatched, missed: tally.stopped + unmatched)
+                : PageAlbumStatus(phase: .downloading, done: tally.settled,
+                                  total: tally.total, missed: tally.stopped + unmatched)
+        }
+        if next != pageAlbums { pageAlbums = next }
     }
 
     /// One job's share of its album's bar: a job that has stopped is a whole
@@ -1055,7 +1151,8 @@ final class DownloadManager: ObservableObject {
                                   startAttempts: job.startAttempts,
                                   asksQuality: job.quality == .ask,
                                   qualityChoice: job.qualityChoice,
-                                  sharedItemID: job.sharedItemID)
+                                  sharedItemID: job.sharedItemID,
+                                  pageAlbum: stateRaw == "finished" ? nil : job.pageAlbum)
         }
         // The cap is on *history*: unfinished work is never dropped to make
         // room for a record of finished work.
@@ -1398,6 +1495,49 @@ final class DownloadManager: ObservableObject {
         processNext()
     }
 
+    /// The built-in browser's **Download Album**: one job that reads the
+    /// album (through the API with credentials, else from what its page
+    /// listed), matches every track to YouTube and files the record whole as
+    /// Discography's Download Album does (`fileAlbum`). Ignored while the same
+    /// album is already being found or downloaded.
+    func enqueuePageAlbum(_ album: BrowserPageAlbum) {
+        enqueuePageAlbum(PageAlbumRequest(album))
+    }
+
+    private func enqueuePageAlbum(_ request: PageAlbumRequest) {
+        if let status = pageAlbums[request.id], status.phase == .finding || status.phase == .downloading {
+            appLog("\"\(request.name)\" is already on its way — not queueing it twice.", category: "Queue")
+            return
+        }
+        let job = DownloadJob(url: request.url, mode: .audio, isPlaylist: true,
+                              spotifyRef: .direct(kind: .album, id: request.id),
+                              queuedTitle: request.name,
+                              queuedArtist: request.artist.isEmpty ? nil : request.artist)
+        job.pageAlbum = request
+        job.onStateChange = { [weak self] job in self?.pageAlbumJobMoved(job) }
+        pageAlbumJobs[request.id] = job.id
+        pageAlbumFolders[request.id] = nil
+        pageAlbumMisses[request.id] = nil
+        pageAlbums[request.id] = PageAlbumStatus(phase: .finding, done: 0, total: request.tracks.count)
+        jobs.insert(job, at: 0)
+        appLog("Queued Spotify album \"\(request.name)\" from the browser (\(request.tracks.count) track(s) listed on its page).",
+               category: "Queue")
+        persistHistory()
+        processNext()
+    }
+
+    /// A browser album's own job stopping before its tracks were queued —
+    /// failed, or cancelled from the queue, whether or not it had started.
+    private func pageAlbumJobMoved(_ job: DownloadJob) {
+        guard let albumID = job.pageAlbum?.id, pageAlbumJobs[albumID] == job.id,
+              pageAlbumFolders[albumID] == nil else { return }
+        switch job.state {
+        case .failed: pageAlbums[albumID] = PageAlbumStatus(phase: .failed)
+        case .cancelled: pageAlbums[albumID] = PageAlbumStatus(phase: .cancelled)
+        default: break
+        }
+    }
+
     func clearFinished() {
         jobs.removeAll { $0.state.isFinishedOrStopped }
         persistHistory()
@@ -1422,6 +1562,15 @@ final class DownloadManager: ObservableObject {
         // otherwise read "queued" on the list for good.
         if job.sharedItemID != nil, job.state == .queued, activeTasks[job.id] == nil {
             job.state = .cancelled
+        }
+        // Likewise a browser album taken out before its songs were queued:
+        // its page's button offers it again (and Restart can re-queue it)
+        // rather than reading "Finding Songs" for good. Anything the old job
+        // still reports afterwards is ignored, as it's no longer the album's.
+        if let albumID = job.pageAlbum?.id, pageAlbumJobs[albumID] == job.id,
+           pageAlbumFolders[albumID] == nil {
+            pageAlbumJobs[albumID] = nil
+            pageAlbums[albumID] = PageAlbumStatus(phase: .cancelled)
         }
         activeTasks[job.id]?.cancel()
         jobs.removeAll { $0.id == job.id }
@@ -1454,8 +1603,14 @@ final class DownloadManager: ObservableObject {
         let albumTitle = job.albumTitle
         // A shared-list item stays one, so the list hears how the retry went.
         let sharedItemID = job.sharedItemID
+        let pageAlbum = job.pageAlbum
         remove(job)
         appLog("Restarting: \(url)", category: "Queue")
+        // A browser album is filed whole again, with the tracks its page listed.
+        if let pageAlbum {
+            enqueuePageAlbum(pageAlbum)
+            return
+        }
         // Re-read the reference from the URL rather than trusting the job's:
         // a row restored from history carries no live `spotifyRef`.
         if let ref = SpotifyRef.parse(url) {
@@ -2020,6 +2175,45 @@ final class DownloadManager: ObservableObject {
         throw apiError ?? SpotifyError.trackPageUnreadable
     }
 
+    /// The rest of a browser **Download Album**: every track matched to
+    /// YouTube, then the record queued the way Discography's Download Album
+    /// queues one (`enqueueAlbum`) — one folder named after the album,
+    /// wearing its cover, tracks slotted in album order, songs already in the
+    /// folder skipped, and the misses left out.
+    private func fileAlbum(_ collection: SpotifyCollection, from request: PageAlbumRequest,
+                           job: DownloadJob) async throws {
+        let albumID = request.id
+        let resolved = await SpotifyResolver.resolve(collection) { [weak self] done, total in
+            job.progressNote = "Finding \(done) of \(total)…"
+            guard let self, self.pageAlbumJobs[albumID] == job.id else { return }
+            self.pageAlbums[albumID] = PageAlbumStatus(phase: .finding, done: done, total: total)
+        }
+        job.progressNote = nil
+        try Task.checkCancellation()
+        // Taken out of the queue while it searched: a newer tap may own the
+        // album's button by now.
+        guard pageAlbumJobs[albumID] == job.id else { throw CancellationError() }
+        guard !resolved.entries.isEmpty else { throw SpotifyError.noMatches(collection.name) }
+        let cover = request.imageURL ?? collection.tracks.lazy.compactMap(\.albumImageURL).first
+        let picks = resolved.entries.map {
+            AlbumTrack(url: $0.url, title: $0.trackName, artist: $0.trackArtist,
+                       artworkURL: $0.artworkURL ?? cover)
+        }
+        let considered = min(collection.tracks.count, SpotifyResolver.maxTracks)
+        // The misses count against the album on its button from the first
+        // tally on.
+        pageAlbumMisses[albumID] = considered - resolved.entries.count
+        guard let folder = enqueueAlbum(named: collection.name, tracks: picks, mode: job.mode,
+                                        artworkURL: cover) else {
+            throw SpotifyError.noMatches(collection.name)
+        }
+        pageAlbumFolders[albumID] = folder.id
+        job.state = .finished
+        appLog("Spotify album \"\(collection.name)\" → \(picks.count) of \(considered) track(s) matched, filed into \"\(folder.name)\".",
+               level: .success, category: "Queue")
+        persistHistory()
+    }
+
     private func runSpotify(_ job: DownloadJob, ref: SpotifyRef) async {
         job.state = .extracting
         defer { job.progressNote = nil }
@@ -2054,11 +2248,34 @@ final class DownloadManager: ObservableObject {
                 return
             }
 
-            guard let client else { throw SpotifyError.collectionNeedsCredentials(kind.rawValue) }
-            let collection = try await client.collection(kind: kind, id: id)
+            // A browser album brings the tracks its page listed: they stand
+            // in when there are no credentials or the API can't read it.
+            let listed = job.pageAlbum.map { SpotifyCollection(name: $0.name, tracks: $0.tracks) }
+            let collection: SpotifyCollection
+            if let client {
+                do {
+                    collection = try await client.collection(kind: kind, id: id)
+                } catch {
+                    guard let listed, !listed.tracks.isEmpty, !isCancellation(error) else { throw error }
+                    appLog("Spotify's API couldn't read \"\(listed.name)\" (\(error.localizedDescription)) — using the \(listed.tracks.count) track(s) its page listed.",
+                           level: .warning, category: "Queue")
+                    collection = listed
+                }
+            } else if let listed, !listed.tracks.isEmpty {
+                appLog("No Spotify credentials — using the \(listed.tracks.count) track(s) \"\(listed.name)\"'s page listed.",
+                       category: "Queue")
+                collection = listed
+            } else {
+                throw SpotifyError.collectionNeedsCredentials(kind.rawValue)
+            }
             job.title = collection.name
             guard !collection.tracks.isEmpty else { throw SpotifyError.noMatches(collection.name) }
             try Task.checkCancellation()
+
+            if let request = job.pageAlbum {
+                try await fileAlbum(collection, from: request, job: job)
+                return
+            }
 
             // Each track costs a YouTube search, so this is the slow part —
             // the row counts them off rather than sitting on "Preparing…".

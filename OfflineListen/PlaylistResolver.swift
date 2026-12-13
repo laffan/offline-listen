@@ -19,6 +19,11 @@ struct PlaylistEntry: Identifiable, Hashable {
     /// Album-art URL for the finished download to wear, when the resolver knew
     /// one (Spotify entries do; YouTube playlist entries don't).
     var artworkURL: String? = nil
+    /// The song's own name and artist, when the entry was matched from a
+    /// catalogue (a Spotify track) — what an album filed whole names its
+    /// tracks by, as Discography's Download Album does.
+    var trackName: String? = nil
+    var trackArtist: String? = nil
 }
 
 /// A playlist resolved into the individual entries we can download.

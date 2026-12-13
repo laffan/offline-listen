@@ -97,6 +97,8 @@ func browserDuration(_ value: Any?) -> Double? {
     var seconds: Double?
     if let number = value as? Double {
         seconds = number
+    } else if let number = value as? Int {
+        seconds = Double(number)
     } else if let text = (value as? String)?.trimmingCharacters(in: .whitespaces),
               text.range(of: #"^\d{1,2}(:\d{2}){1,2}$"#, options: .regularExpression) != nil {
         seconds = text.split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) }
@@ -133,6 +135,59 @@ struct BrowserPageTrack: Equatable {
             : String(title.prefix(300))
         self.artist = String(artist.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
         self.duration = duration
+    }
+}
+
+/// An album as Spotify's album page offers it, for the built-in browser's
+/// **Download Album** (`browser-page.js`): its id and naming, and its tracks
+/// as the page could list them — from the album's embed page, or failing
+/// that the tracklist rows on screen. With Spotify credentials saved the app
+/// reads the album through the API instead, which also gives each track's
+/// ISRC; these tracks are what it goes on otherwise.
+///
+/// Page-side data, so it's all checked: the id must be a Spotify id, every
+/// track a Spotify track link (others are dropped, as are repeats), the
+/// cover an https address, and nothing runs past the sizes the app takes.
+struct BrowserPageAlbum: Equatable {
+    /// As many tracks as one Spotify link resolves (`SpotifyResolver.maxTracks`).
+    static let maxTracks = 200
+
+    let id: String
+    let title: String
+    let artist: String
+    let imageURL: String?
+    let tracks: [BrowserPageTrack]
+
+    var url: String { "https://open.spotify.com/album/\(id)" }
+
+    init?(message album: [String: Any]) {
+        guard let id = album["id"] as? String,
+              id.range(of: "^[A-Za-z0-9]{22}$", options: .regularExpression) != nil else { return nil }
+        var seen = Set<String>()
+        var tracks: [BrowserPageTrack] = []
+        for case let item as [String: Any] in (album["tracks"] as? [Any]) ?? [] {
+            guard tracks.count < Self.maxTracks else { break }
+            guard let track = BrowserPageTrack(message: item), track.link.source == "spotify",
+                  seen.insert(track.link.url).inserted else { continue }
+            tracks.append(track)
+        }
+        let image = (album["image"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.init(id: id,
+                  title: album["title"] as? String ?? "",
+                  artist: album["artist"] as? String ?? "",
+                  imageURL: image.flatMap { URL(string: $0)?.scheme == "https" && $0.count <= 2000 ? $0 : nil },
+                  tracks: tracks)
+    }
+
+    /// A blank title reads "Spotify album", which the album's own name
+    /// replaces once it's read.
+    init(id: String, title: String, artist: String, imageURL: String?, tracks: [BrowserPageTrack]) {
+        self.id = id
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = title.isEmpty ? "Spotify album" : String(title.prefix(300))
+        self.artist = String(artist.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        self.imageURL = imageURL
+        self.tracks = tracks
     }
 }
 

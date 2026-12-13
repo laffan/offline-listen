@@ -127,7 +127,7 @@ through to draining `SharedInbox`.
 | Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
 | Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
 | Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks, `enqueueShared`), `DownloadView.swift`, `SharedDownloadList.swift` (the shared list's file formats, `SharedDownloadListStore`) |
-| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, desktop/mobile per site, the page script, address bar and toolbar **+**, `BrowserSidebar`), `browser-page.js` (the app's own page script: `offlineListenPageTrack`, the tracklist **+**), `browser-zoom.js` (the iPhone viewport zoom), `BrowserLists.swift` (both platforms: `BrowserLink`, `BrowserPageTrack`, `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
+| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, desktop/mobile per site, the page script, address bar and toolbar **+**, `BrowserSidebar`), `browser-page.js` (the app's own page script: `offlineListenPageTrack`, the tracklist **Download Song** and album **Download Album** buttons), `browser-zoom.js` (the iPhone viewport zoom), `BrowserLists.swift` (both platforms: `BrowserLink`, `BrowserPageTrack`, `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
 | Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
 | Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
 | Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
@@ -464,7 +464,7 @@ and re-parented into each container (`BrowserWebView`).
   header's `h1` and `creator-link`s; YouTube uses the title, owner link and
   `<video>` length. The call always returns an object (WebKit's Swift
   result wrappers have trapped on a nil result).
-- **Tracklist +** (`browser-page.js`, open.spotify.com only): every
+- **Download Song** (`browser-page.js`, open.spotify.com only): every
   `[data-testid="tracklist-row"]` with a `/track/` link gets a
   `button.offline-listen-add` inserted before its `more-button`, re-read on
   each pass (a `MutationObserver` on child lists and `href`, debounced, plus a
@@ -476,9 +476,54 @@ and re-parented into each container (`BrowserWebView`).
   `BrowserPageTrack` parses the link, and queues it as audio. The app pushes
   each link's newest state (`BrowserListStore.states(of:)`) into the world
   with `offlineListenStates(map)` whenever `additions` changes and after
-  each page load; a failed or cancelled track can be tapped again. Icons are
-  built with DOM calls, not `innerHTML`, in case the page's content policy
-  refuses markup.
+  each page load; a failed or cancelled track can be tapped again. The
+  button is a filled red (`#e22134`) pill whose text is the state (Download
+  Song, Queued, Downloading…, Downloaded, Retry Download), set with
+  `textContent` rather than `innerHTML` in case the page's content policy
+  refuses markup; its styles live in one injected `<style
+  id="offline-listen-style">`.
+- **Download Album** (`browser-page.js`, open.spotify.com `/album/<id>`,
+  also under `/intl-xx/`): one `button.offline-listen-album` in the same
+  style, larger, appended to the header's `action-bar-row` (play, save, …),
+  or placed after the `h1` when there is none; it is moved back if React
+  re-renders the header and removed off album pages. A tap fetches the
+  album's same-origin embed page (`/embed/album/<id>`, no cookies, 10 s
+  timeout) for `entity.trackList[]` (`uri`, `title`, `subtitle`,
+  `duration` in ms), the widest https `coverArt` source and the artist; if
+  that fails it uses the tracklist rows on screen and the header's `h1`,
+  `creator-link` and cover image (or `document.title`), and posts
+  `{type: "addAlbum", album: {id, title, artist, imageURL, tracks}}`. The
+  app accepts it only from open.spotify.com and only if
+  `BrowserPageAlbum(message:)` parses (22-character id; Spotify track links
+  only, deduplicated, at most 200; https cover only) and calls
+  `DownloadManager.enqueuePageAlbum`, which ignores an album already finding
+  or downloading and otherwise queues one album job (`isPlaylist`,
+  `spotifyRef .direct(.album, id)`, the request kept on
+  `DownloadJob.pageAlbum`). `runSpotify` lists its tracks from the Web API
+  when a client exists, falling back to the page's list on any error but
+  cancellation, and from the page's list without credentials; then
+  `fileAlbum` matches them with `SpotifyResolver.resolve` (as Discography's
+  Download Album does, five at a time) and hands the matches, in album order
+  with the catalogue titles and artists (`PlaylistEntry.trackName` /
+  `trackArtist`) and the cover, to `enqueueAlbum` — so the songs land in one
+  library album folder, an existing same-named album is reused and songs
+  already there are skipped. The album job then finishes; the songs are
+  ordinary audio jobs. `pageAlbums` (`PageAlbumStatus`: finding,
+  downloading, downloaded, failed, cancelled; done/total/missed) is
+  rebuilt from `albumProgress` in `refreshAlbumProgress` and pushed to the
+  page with `offlineListenAlbumStates(map)`, which labels the button
+  (Getting Album… until the app answers, Finding Songs d/t, Downloading d/t,
+  Album Downloaded, Retry N Missing, Retry Album). Clearing or restarting
+  the album job before its songs are queued puts the button back
+  (cancelled), and anything the old job reports afterwards is ignored
+  (`pageAlbumJobs` names each album's current job; `fileAlbum` stops after
+  its search if it is no longer that job); Restart then queues a fresh one.
+  A tap on Retry N Missing queues the album again and `enqueueAlbum` skips
+  the songs already downloaded. While an album's songs are still
+  downloading a second request for it is refused with a Log line. The
+  request (`PageAlbumRequest`, Codable) is saved on the job's
+  `DownloadRecord` unless it finished, so an album still waiting at a
+  relaunch resumes with its page's tracks and button state.
 - **Audio hand-off**: page media starting pauses `PlaybackManager` and stops
   `ENPreviewPlayer`; either of them starting calls
   `pauseAllMediaPlayback`. Non-HTTP(S) navigations (app links such as
@@ -674,6 +719,12 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
   `__NEXT_DATA__` shape is unconfirmed — the Log tab's `Spotify page:` lines
   say which step failed. The zoom script was run in jsdom only; WebKit's
   handling of a rewritten viewport is taken from its source, not a device.
+  Download Album was run in jsdom against hand-made album-page markup and an
+  embed page of the same assumed shape, and the `DownloadManager` side as
+  stubbed slices on Linux (the restore at launch only by reading); that the
+  header's `action-bar-row` testid exists on a real album page is
+  unconfirmed (it falls back to under the title), and the Log tab says
+  whether the songs came from the embed page or the rows on screen.
 - Shared Download List: not yet built with the Apple SDKs. The store's file
   logic was compiled and exercised on Linux against stubbed Apple APIs; the
   `DownloadManager` hooks, the Download button and the Settings section were

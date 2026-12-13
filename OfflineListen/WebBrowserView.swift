@@ -67,8 +67,10 @@ final class WebBrowserModel: NSObject, ObservableObject {
     var onPlayed: ((BrowserPlayedTrack) -> Void)?
     /// A page's audio or video started playing.
     var onMediaStarted: (() -> Void)?
-    /// The **+** beside a Spotify tracklist row was tapped.
+    /// The **Download Song** beside a Spotify tracklist row was tapped.
     var onAddFromPage: ((BrowserPageTrack) -> Void)?
+    /// An album page's **Download Album** was tapped.
+    var onAddAlbumFromPage: ((BrowserPageAlbum) -> Void)?
 
     private nonisolated static let messageName = "offlineListen"
     private static let world = WKContentWorld.world(name: "OfflineListen")
@@ -84,6 +86,8 @@ final class WebBrowserModel: NSObject, ObservableObject {
     private var observations: [NSKeyValueObservation] = []
     /// What the in-page **+** buttons last heard, sent again to each new page.
     private var pageStates = "{}"
+    /// What the album pages' Download Album buttons last heard.
+    private var albumStates = "{}"
 
     override init() {
         siteModes = UserDefaults.standard.dictionary(forKey: Self.siteModesKey) as? [String: String] ?? [:]
@@ -381,8 +385,26 @@ final class WebBrowserModel: NSObject, ObservableObject {
         sendStates()
     }
 
+    /// Tells an album page's **Download Album** how each album queued from
+    /// the browser stands, now and on every page after.
+    func showAlbumStates(_ states: [String: PageAlbumStatus]) {
+        let plain = states.mapValues { status -> [String: Any] in
+            ["phase": status.phase.rawValue, "done": status.done, "total": status.total, "missed": status.missed]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: plain),
+              let json = String(data: data, encoding: .utf8) else { return }
+        albumStates = json
+        sendAlbumStates()
+    }
+
     private func sendStates() {
         created?.evaluateJavaScript("globalThis.offlineListenStates && globalThis.offlineListenStates(\(pageStates));",
+                                    in: nil, in: Self.world, completionHandler: nil)
+        sendAlbumStates()
+    }
+
+    private func sendAlbumStates() {
+        created?.evaluateJavaScript("globalThis.offlineListenAlbumStates && globalThis.offlineListenAlbumStates(\(albumStates));",
                                     in: nil, in: Self.world, completionHandler: nil)
     }
 
@@ -403,6 +425,14 @@ final class WebBrowserModel: NSObject, ObservableObject {
                   let offered = BrowserPageTrack(message: track),
                   offered.link.source == "spotify" else { return }
             onAddFromPage?(offered)
+        case "addAlbum":
+            guard host == "open.spotify.com",
+                  let album = body["album"] as? [String: Any],
+                  let offered = BrowserPageAlbum(message: album) else { return }
+            let listedBy = (album["listedBy"] as? String) == "embed" ? "its embed page" : "the rows on screen"
+            appLog("Browser: Download Album for \"\(offered.title)\" — \(offered.tracks.count) track(s) from \(listedBy).",
+                   category: "Browser")
+            onAddAlbumFromPage?(offered)
         case "mediaStarted":
             onMediaStarted?()
         case "debug":
@@ -421,7 +451,8 @@ final class WebBrowserModel: NSObject, ObservableObject {
     /// on Spotify and YouTube only — the Safari extension's content scripts
     /// themselves, bundled from `offline-listen-extension/` unchanged, then
     /// the browser's own additions: what the toolbar's **+** asks the page,
-    /// and the **+** beside each row of a Spotify tracklist.
+    /// the **Download Song** beside each row of a Spotify tracklist and the
+    /// **Download Album** in an album page's header.
     private nonisolated static let pageScript: String = {
         let bridge = """
         (() => {
@@ -653,6 +684,9 @@ struct WebBrowserView: View {
                 guard let lists, let downloads else { return }
                 lists.add(track, mode: .audio, using: downloads)
             }
+            model.onAddAlbumFromPage = { [weak downloads = downloads] album in
+                downloads?.enqueuePageAlbum(album)
+            }
             model.onMediaStarted = { [weak playback = playback, weak previewPlayer = previewPlayer] in
                 if let playback, playback.isPlaying { playback.togglePlayPause() }
                 previewPlayer?.stop()
@@ -661,6 +695,9 @@ struct WebBrowserView: View {
         // The publisher speaks before the list changes, with the new list.
         .onReceive(lists.$additions) { additions in
             model.showStates(BrowserListStore.states(of: additions))
+        }
+        .onReceive(downloads.$pageAlbums) { albums in
+            model.showAlbumStates(albums)
         }
         .onChange(of: model.url) { _ in
             if !addressFocused { address = model.displayHost }
