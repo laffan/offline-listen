@@ -54,12 +54,17 @@
         const id = spotifyTrackID(location.pathname);
         if (!id) return null;
 
-        // Playing now: the now-playing bar names it best, and knows its length.
-        const bar = document.querySelector('[data-testid="now-playing-widget"]');
-        const playingHere = bar && Array.from(bar.querySelectorAll("a[href]"))
-            .some((link) => spotifyTrackID(link.getAttribute("href")) === id);
+        // Playing now: the now-playing widget names it best, and knows its
+        // length. It's "now-playing-widget-v2" since late 2026, and its links
+        // go to the album rather than the track, so it counts as this track
+        // when it links here (older versions) or shows the page's title.
+        const bar = document.querySelector('[data-testid^="now-playing-widget"]');
+        const titleLink = bar && bar.querySelector('[data-testid="context-item-link"], [data-testid="context-item-info-title"]');
+        const heading = document.querySelector("main h1") || document.querySelector("h1");
+        const playingHere = bar && (Array.from(bar.querySelectorAll("a[href]"))
+            .some((link) => spotifyTrackID(link.getAttribute("href")) === id)
+            || (titleLink && heading && clean(titleLink.textContent).toLowerCase() === clean(heading.textContent).toLowerCase()));
         if (playingHere) {
-            const titleLink = bar.querySelector('[data-testid="context-item-link"], [data-testid="context-item-info-title"]');
             const title = clean(titleLink && titleLink.textContent);
             const artist = unique(Array.from(bar.querySelectorAll('[data-testid="context-item-info-artist"], a[href*="/artist/"]'))
                 .map((element) => clean(element.textContent))).join(", ");
@@ -83,7 +88,6 @@
         if (named) return { title: clean(named[1]), artist: clean(named[2]), duration: null };
 
         // The web player's header: the title, and the artists linked under it.
-        const heading = document.querySelector("main h1") || document.querySelector("h1");
         const artist = unique(Array.from(document.querySelectorAll('[data-testid="creator-link"]'))
             .map((element) => clean(element.textContent))).join(", ");
         return { title: clean(heading && heading.textContent), artist, duration: null };

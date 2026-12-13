@@ -127,7 +127,7 @@ through to draining `SharedInbox`.
 | Player | `PlaybackManager.swift` (AVPlayer engine, audio session, now-playing, remote commands, watchdog), `PlayerView.swift` (Player, mini player, scrubber, sleeve actions, captions overlay, `TrackArtwork`/`FolderArtwork` loaders), `TrimEditor.swift`, `Subtitles.swift`, `ChapterSplitter.swift` |
 | Lock screen | `LockScreenPlayer.swift` (app side), `LockScreenPlayerShared.swift`, `OfflineListenWidget/LockScreenPlayerActivity.swift` (views) |
 | Downloads | `DownloadManager.swift` (queue, `DownloadJob`, album enqueue/progress, `ArtworkFetcher`, `VideoQualityChooser` use, background tasks, `enqueueShared`), `DownloadView.swift`, `SharedDownloadList.swift` (the shared list's file formats, `SharedDownloadListStore`) |
-| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, desktop/mobile per site, the page script, address bar and toolbar **+**, `BrowserSidebar`), `browser-page.js` (the app's own page script: `offlineListenPageTrack`, the tracklist **+**), `BrowserLists.swift` (both platforms: `BrowserLink`, `BrowserPageTrack`, `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
+| Built-in browser | `WebBrowserView.swift` (iOS: `WebBrowserModel`, desktop/mobile per site, the page script, address bar and toolbar **+**, `BrowserSidebar`), `browser-page.js` (the app's own page script: `offlineListenPageTrack`, the tracklist **+**), `browser-zoom.js` (the iPhone viewport zoom), `BrowserLists.swift` (both platforms: `BrowserLink`, `BrowserPageTrack`, `BrowserListStore`, `TrackedItemRecorder`); the content scripts are bundled from `offline-listen-extension/Extension/Resources/` |
 | Extraction | `CompositeExtractor.swift`, `VimeoExtractor.swift`, `YouTubeKitExtractor.swift`, `YouTubeExtractor.swift` (`MediaExtractor`, yt-dlp extractor + forced-client recovery, `MediaVerifier`, `MediaDuration`), `ExtractionMemory.swift`, `AudioStreamDownloader.swift`, `HLSDownloader.swift`, `VideoMerger.swift`, `VideoAudioExtractor.swift`, `PlaylistResolver.swift`, `ChapterFetcher.swift` |
 | Python / JS | `PythonGate.swift`, `PythonBridge.swift`, `JSChallengeSolver.swift`, `POTokenMinter.swift`, `ytdlp/` (bundled solver scripts + yt-dlp plugin; see `ytdlp/scripts/README.md`), `MacYtDlp.swift` (Mac subprocess yt-dlp) |
 | Spotify | `SpotifyClient.swift` (client, rate limiter, usage meter, metadata cache), `SpotifyRef.swift`, `SpotifyResolver.swift` (YouTube matching, `AlbumConversion`), `SpotifySettings.swift` |
@@ -403,9 +403,26 @@ and re-parented into each container (`BrowserWebView`).
   stores an override per site (`site(of:)`: last two labels, three under a
   two-letter TLD with a short second level) in `UserDefaults`
   (`browserSiteModes`) and reloads.
-- **Page script** (`WebBrowserModel.pageScript`): one `WKUserScript` at
-  document end, main frame only, in a named `WKContentWorld`, so the page's
-  own JavaScript can't see it. It defines `browser.runtime.sendMessage` as a
+- **Zoom** (iPhone only, `browser-zoom.js`): Spotify's desktop page still says
+  `width=device-width, initial-scale=1, maximum-scale=1`, so on an iPhone its
+  desktop layout is laid out 390 points wide. A document-start user script
+  rewrites any viewport that follows the device's width (`width=device-width`,
+  or no width with a scale) to `width=device-width, initial-scale=z,
+  minimum-scale=z`; WebKit's `ViewportConfiguration::layoutWidth()` then
+  widens the layout to view width ÷ z when the stated width doesn't fill the
+  view at that scale, so 50% lays the page out 780 wide at half size. The
+  page's own content is kept on the tag (`data-offline-listen-original`) and
+  put back at 100%; a `MutationObserver` catches tags added or changed later,
+  and fixed-width or missing viewports are left alone. `WKWebView.pageZoom`
+  wasn't used: on iPhone it has been reported to misbehave
+  (bugs.webkit.org 213603). Defaults: 0.5 for a site in desktop mode, 1
+  otherwise; Zoom Out/In in the house menu steps through 0.5–1.0, stored per
+  site in `UserDefaults` (`browserZooms`), reinstalls the user scripts with
+  the new per-site map (`globalThis.offlineListenZoomConfig`) and applies it
+  to the page on screen (`offlineListenZoom(z)`).
+- **Page script** (`WebBrowserModel.pageScript`): a `WKUserScript` at
+  document end (after the zoom script at document start), main frame only, in
+  a named `WKContentWorld`, so the page's own JavaScript can't see it. It defines `browser.runtime.sendMessage` as a
   post to the `offlineListen` message handler, watches for unmuted media
   starting (`play` events in capture, plus Media Session `playbackState`),
   and runs `content-spotify.js` / `content-youtube.js` — the extension's
@@ -413,8 +430,28 @@ and re-parented into each container (`BrowserWebView`).
   there is one copy — only on their hosts, then the app's own
   `browser-page.js`. `played` messages are accepted
   only from those hosts and only with a link of the two normalised shapes
-  (`BrowserPlayedTrack`). The handler is held through a weak proxy (the
-  content controller retains handlers).
+  (`BrowserPlayedTrack`). `debug` messages from those hosts go to the Log tab
+  (category Browser). The handler is held through a weak proxy (the content
+  controller retains handlers).
+- **Spotify track id** (`content-spotify.js`, shared with the extension): in
+  late 2026 Spotify renamed `now-playing-widget` to `now-playing-widget-v2`
+  (matched as `[data-testid^="now-playing-widget"]`), and its title links to
+  `/album/<id>`, its artists to `/artist/<id>`, with no track id. The id comes
+  from, in order: a `/track/` or `spotify:track:` link in the widget (older
+  markup); a `tracklist-row` on the page whose `internal-track-link` text and
+  `/artist/` links match the widget's title and artists (one id only); the
+  same-origin embed page of the album (or playlist) the widget links to,
+  `/embed/album/<id>`, whose `__NEXT_DATA__` JSON lists
+  `props.pageProps.state.data.entity.trackList[]` with `uri`, `title` and
+  `duration` (ms), matched by title (case, spacing and curly quotes folded;
+  nearest length breaks a tie), fetched once per album. With no widget, only
+  the title's link is read, not the whole footer, so another track's link
+  can't be taken. The play is reported once the lookup settles; one that
+  failed is retried after 45 s while it plays, and a linked report carries
+  `replaces: "spotify-title:…"` so both histories (`recordPlay` in
+  `BrowserLists.swift` and `background.js`) drop the name-only entry. A play
+  reported without a link sends a `debug` message with what was tried and
+  the widget's links.
 - **Toolbar +**: `BrowserLink` parses the address (Spotify `/track/<id>`,
   also under `/intl-xx/` or `/embed/`; YouTube `watch?v=`, `/shorts/`,
   `/live/`, `/embed/`, `youtu.be`) into the normalised link; the button is
@@ -422,7 +459,7 @@ and re-parented into each container (`BrowserWebView`).
   a check or an arrow once added. Tapping it asks the page
   (`callAsyncJavaScript` in the content world →
   `offlineListenPageTrack()`) for title, artist and length: the now-playing
-  bar when it's that track, the meta tags of Spotify's phone page, the
+  widget when it links to that track or shows the page's `h1` title, the meta tags of Spotify's phone page, the
   English `document.title` ("… - song and lyrics by … | Spotify"), then the
   header's `h1` and `creator-link`s; YouTube uses the title, owner link and
   `<video>` length. The call always returns an object (WebKit's Swift
@@ -508,6 +545,10 @@ Client Credentials only (public metadata). Credentials in the Keychain.
   `/tracks?ids=` sweep. `SpotifyUsageMeter` counts the day's requests.
 - Matching (`SpotifyResolver`): ISRC search first, then `"artist - title"`
   with a ±15 s duration gate; at most 200 tracks per paste.
+- **One track, many sources** (`DownloadManager.spotifyTrack(id:client:job:)`):
+  with credentials, `GET /tracks/<id>`; if that fails for any reason but
+  cancellation (a 404 included), the track's public page, then the name the
+  item came with; the API's error is reported only when nothing answers.
 - **No credentials** (`runSpotify`): a single track is still resolved.
   `SpotifyTrackPage` fetches `open.spotify.com/track/<id>` as an iPhone
   (Safari on a Mac gets the web player's empty shell) and reads `og:title`,
@@ -626,7 +667,13 @@ extension only stashes URLs; the app drains them with `enqueueLinks`.
   desktop layout's usability at iPhone width; and whether audio keeps playing
   with the app in the background. If the desktop player won't play on a
   device, Request Mobile Website on spotify.com goes back to the first
-  build's behaviour.
+  build's behaviour. The Spotify id lookup was tested in jsdom against
+  hand-made widget markup taken from third-party reports (lyrics-everywhere
+  PR 41, Lumen issue 181) and an embed page shaped as `spotify-url-info`
+  reads it; Spotify's real embed page wasn't fetched for this, so its
+  `__NEXT_DATA__` shape is unconfirmed — the Log tab's `Spotify page:` lines
+  say which step failed. The zoom script was run in jsdom only; WebKit's
+  handling of a rewritten viewport is taken from its source, not a device.
 - Shared Download List: not yet built with the Apple SDKs. The store's file
   logic was compiled and exercised on Linux against stubbed Apple APIs; the
   `DownloadManager` hooks, the Download button and the Settings section were

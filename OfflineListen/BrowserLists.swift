@@ -151,6 +151,10 @@ struct BrowserPlayedTrack: Equatable {
     let artist: String
     /// Seconds, when the page showed a length.
     var duration: Double? = nil
+    /// The `spotify-title:…` key this track was listed under before its link
+    /// was found (the page looks the id up after the track starts): that
+    /// entry gives way to this one.
+    var replaces: String? = nil
 
     /// Reads a `{ type: "played", track: {…} }` message's track. Page-side
     /// data, so everything is checked: the link must be one of the two
@@ -167,16 +171,21 @@ struct BrowserPlayedTrack: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
         self.url = (track["url"] as? String).flatMap(Self.validURL)
         self.duration = browserDuration(track["duration"])
+        if let replaces = track["replaces"] as? String, replaces.hasPrefix("spotify-title:"),
+           replaces.count < 500, replaces != key {
+            self.replaces = replaces
+        }
     }
 
     init(source: String, key: String, url: String?, title: String, artist: String,
-         duration: Double? = nil) {
+         duration: Double? = nil, replaces: String? = nil) {
         self.source = source
         self.key = key
         self.url = url
         self.title = title
         self.artist = artist
         self.duration = duration
+        self.replaces = replaces
     }
 
     private static func validURL(_ string: String) -> String? {
@@ -274,6 +283,11 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
 
     func recordPlay(_ track: BrowserPlayedTrack) {
         let now = Date()
+        // The same track listed by name alone before its link was found.
+        var earlier: BrowserHistoryEntry?
+        if let replaces = track.replaces, let index = history.firstIndex(where: { $0.key == replaces }) {
+            earlier = history.remove(at: index)
+        }
         if let index = history.firstIndex(where: { $0.key == track.key }) {
             var entry = history.remove(at: index)
             entry.lastPlayed = now
@@ -287,7 +301,8 @@ final class BrowserListStore: ObservableObject, TrackedItemRecorder {
         } else {
             history.insert(BrowserHistoryEntry(key: track.key, source: track.source, url: track.url,
                                                title: track.title, artist: track.artist,
-                                               firstPlayed: now, lastPlayed: now, plays: 1,
+                                               firstPlayed: earlier?.firstPlayed ?? now, lastPlayed: now,
+                                               plays: earlier?.plays ?? 1,
                                                duration: track.duration), at: 0)
         }
         if history.count > Self.historyLimit {

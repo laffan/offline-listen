@@ -54,14 +54,20 @@ seconds for iCloud Drive, sometimes longer.
 ## What it can and can't see
 
 - **Spotify**: the track in the now-playing bar, read from the page. Spotify's
-  markup isn't documented and changes; the script reads the track link several
-  ways (a `/track/<id>` link, or `spotify:track:<id>` in the title link's
-  query) and the title and artist from the bar, the browser's Media Session,
-  or failing those the text of the track link. It also reports the playback
-  bar's length ("2:43"), which only the iOS app's built-in browser uses.
-  If it can find the title but not the link, the track still appears, with the
-  **+** greyed out and a note saying the link couldn't be found. Podcasts and
-  audiobooks aren't recorded.
+  markup isn't documented and changes. Since late 2026 the now-playing widget
+  links only to the album and the artists, not the track, so the script finds
+  the track's link in this order: a `/track/<id>` or `spotify:track:<id>` link
+  in the widget (older versions had one); the matching row of a tracklist on
+  the page (an album, a playlist, the queue); the album's (or playlist's)
+  embed page on open.spotify.com, which lists each track's title, length and
+  id. The title and artist come from the widget or the browser's Media
+  Session. It also reports the playback bar's length ("2:43"), which only the
+  iOS app's built-in browser uses. If it can find the title but not the link,
+  the track still appears, with the **+** greyed out and a note saying the
+  link couldn't be found, and a line beginning `[Offline Listen]` in the
+  page's console (Develop › the tab › Console) says what was tried. When a
+  link turns up later, it replaces that entry. Podcasts and audiobooks aren't
+  recorded.
 - **YouTube**: the video on a watch, Shorts or live page, and the song on
   YouTube Music. Ads aren't recorded. Links are stored as
   `https://www.youtube.com/watch?v=<id>`, whatever page they were played on.
@@ -163,8 +169,11 @@ stubbed). The handler, the app's window and the Xcode project have only been
 read. The parts most likely to need adjusting:
 
 - **Spotify's markup**: the now-playing selectors were written without a
-  logged-in web player to test against. If tracks show up with the **+** greyed
-  out, the track-link lookup in `content-spotify.js` is the place to look.
+  logged-in web player to test against, from third-party reports of the late
+  2026 markup, and the embed page's track list as other projects read it. If
+  tracks show up with the **+** greyed out, the `[Offline Listen]` console
+  line says which lookup failed; the track-link lookup in `content-spotify.js`
+  is the place to look.
 - **The sandbox exception and macOS privacy prompts** for iCloud Drive and
   `~/Library/CloudStorage`.
 - `$(TeamIdentifierPrefix)` being expanded in the Info.plists (it is in the

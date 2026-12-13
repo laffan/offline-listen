@@ -31,6 +31,12 @@ enum BrowserSiteMode: String {
 /// sites to what Safari would do (desktop on an iPad, mobile on an iPhone),
 /// and the house menu switches the site you're on, remembered per site.
 ///
+/// **Zoom.** On an iPhone a desktop site is shown at 50%: Spotify's web
+/// player still asks to be laid out at the device's width, which squeezes
+/// its desktop layout into the phone's, so `browser-zoom.js` rewrites the
+/// page's viewport to lay it out wider and show it smaller. The house menu
+/// zooms in and out in steps (50–100%), remembered per site.
+///
 /// The model outlives the view: it is owned by the Search screen, and the web
 /// view is created on first use and moved into whichever container is on
 /// screen, so switching to Map and back neither reloads the page nor stops
@@ -54,6 +60,8 @@ final class WebBrowserModel: NSObject, ObservableObject {
     @Published private(set) var progress: Double = 0
     /// Sites switched away from their default, by site (`site(of:)`).
     @Published private var siteModes: [String: String]
+    /// Sites zoomed away from their default, by site: a fraction, 0.5–1.
+    @Published private var zooms: [String: Double]
 
     /// A page played a track long enough to count (`content-*.js`).
     var onPlayed: ((BrowserPlayedTrack) -> Void)?
@@ -70,6 +78,7 @@ final class WebBrowserModel: NSObject, ObservableObject {
         "open.spotify.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"
     ]
     private static let siteModesKey = "browserSiteModes"
+    private static let zoomsKey = "browserZooms"
 
     private var created: WKWebView?
     private var observations: [NSKeyValueObservation] = []
@@ -78,6 +87,8 @@ final class WebBrowserModel: NSObject, ObservableObject {
 
     override init() {
         siteModes = UserDefaults.standard.dictionary(forKey: Self.siteModesKey) as? [String: String] ?? [:]
+        zooms = (UserDefaults.standard.dictionary(forKey: Self.zoomsKey) as? [String: Double] ?? [:])
+            .filter { Self.zoomSteps.contains($0.value) }
         super.init()
     }
 
@@ -101,8 +112,7 @@ final class WebBrowserModel: NSObject, ObservableObject {
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
         let controller = configuration.userContentController
-        controller.addUserScript(WKUserScript(source: Self.pageScript, injectionTime: .atDocumentEnd,
-                                              forMainFrameOnly: true, in: Self.world))
+        installScripts(in: controller)
         // The controller keeps its handlers strongly, and the web view keeps
         // the controller: a weak hop keeps the model out of that loop.
         controller.add(WeakScriptMessageHandler(self), contentWorld: Self.world, name: Self.messageName)
@@ -210,8 +220,11 @@ final class WebBrowserModel: NSObject, ObservableObject {
 
     func siteMode(for url: URL?) -> BrowserSiteMode {
         guard let host = url?.host else { return Self.deviceMode }
-        let site = Self.site(of: host)
-        return siteModes[site].flatMap(BrowserSiteMode.init(rawValue:)) ?? Self.defaultMode(forSite: site)
+        return siteMode(forSite: Self.site(of: host))
+    }
+
+    private func siteMode(forSite site: String) -> BrowserSiteMode {
+        siteModes[site].flatMap(BrowserSiteMode.init(rawValue:)) ?? Self.defaultMode(forSite: site)
     }
 
     /// How the page on screen was asked for.
@@ -231,7 +244,87 @@ final class WebBrowserModel: NSObject, ObservableObject {
         siteModes[site] = mode == Self.defaultMode(forSite: site) ? nil : mode.rawValue
         UserDefaults.standard.set(siteModes, forKey: Self.siteModesKey)
         appLog("Browser: asking for \(site) as \(mode == .desktop ? "a desktop" : "a mobile") site.", category: "Browser")
+        // A site's default zoom follows its mode.
+        reinstallScripts()
         load(url)
+    }
+
+    // MARK: Zoom
+
+    /// The zoom levels the house menu steps through.
+    static let zoomSteps: [Double] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+
+    /// Pages are zoomed on an iPhone only: an iPad shows a desktop site at
+    /// a desktop's width already.
+    static var zoomsPages: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    /// A site's own default: half size for a desktop site on an iPhone, so
+    /// more of its layout fits; full size otherwise.
+    private func defaultZoom(forSite site: String) -> Double {
+        Self.zoomsPages && siteMode(forSite: site) == .desktop ? 0.5 : 1
+    }
+
+    private func zoom(forSite site: String) -> Double {
+        zooms[site] ?? defaultZoom(forSite: site)
+    }
+
+    /// The zoom of the site on screen, when there's a site and pages zoom.
+    var siteZoom: Double? {
+        guard Self.zoomsPages, canSwitchSiteMode, let host = url?.host else { return nil }
+        return zoom(forSite: Self.site(of: host))
+    }
+
+    var canZoomOut: Bool { siteZoom.map { $0 > Self.zoomSteps[0] } ?? false }
+    var canZoomIn: Bool { siteZoom.map { $0 < Self.zoomSteps[Self.zoomSteps.count - 1] } ?? false }
+
+    func zoomOut() { stepZoom(by: -1) }
+    func zoomIn() { stepZoom(by: 1) }
+
+    private func stepZoom(by step: Int) {
+        guard let current = siteZoom, let host = url?.host else { return }
+        let index = Self.zoomSteps.firstIndex(of: current)
+            ?? Self.zoomSteps.lastIndex(where: { $0 < current }) ?? 0
+        let next = Self.zoomSteps[min(max(index + step, 0), Self.zoomSteps.count - 1)]
+        guard next != current else { return }
+        let site = Self.site(of: host)
+        zooms[site] = next == defaultZoom(forSite: site) ? nil : next
+        UserDefaults.standard.set(zooms, forKey: Self.zoomsKey)
+        appLog("Browser: \(site) at \(Int((next * 100).rounded()))%.", category: "Browser")
+        // Pages from now on start at the new zoom; the one on screen changes now.
+        reinstallScripts()
+        created?.evaluateJavaScript("globalThis.offlineListenZoom && globalThis.offlineListenZoom(\(next));",
+                                    in: nil, in: Self.world, completionHandler: nil)
+    }
+
+    /// What `browser-zoom.js` is told before it runs: every site whose zoom
+    /// isn't the fallback's.
+    private func zoomConfiguration() -> String {
+        let fallback: Double = Self.zoomsPages && Self.deviceMode == .desktop ? 0.5 : 1
+        var sites: [String: Double] = [:]
+        for site in Set(siteModes.keys).union(zooms.keys).union(["spotify.com"]) {
+            let level = Self.zoomsPages ? zoom(forSite: site) : 1
+            if level != fallback { sites[site] = level }
+        }
+        let plain: [String: Any] = ["fallback": fallback, "sites": sites]
+        guard let data = try? JSONSerialization.data(withJSONObject: plain, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return "{\"fallback\":1,\"sites\":{}}" }
+        return json
+    }
+
+    /// The viewport rewrite first, at document start so the page lays out
+    /// at its zoom from the start; then the watching scripts once the page
+    /// is there.
+    private func installScripts(in controller: WKUserContentController) {
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(source: "globalThis.offlineListenZoomConfig = \(zoomConfiguration());\n" + Self.zoomScript,
+                                              injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.world))
+        controller.addUserScript(WKUserScript(source: Self.pageScript, injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true, in: Self.world))
+    }
+
+    private func reinstallScripts() {
+        guard let controller = created?.configuration.userContentController else { return }
+        installScripts(in: controller)
     }
 
     private func userAgent(for url: URL?) -> String {
@@ -312,6 +405,11 @@ final class WebBrowserModel: NSObject, ObservableObject {
             onAddFromPage?(offered)
         case "mediaStarted":
             onMediaStarted?()
+        case "debug":
+            // What the page scripts tried when they couldn't read something
+            // (a Spotify track's id), for the Log tab.
+            guard Self.watchedHosts.contains(host), let text = body["message"] as? String else { return }
+            appLog(String(text.prefix(2000)), level: .debug, category: "Browser")
         default:
             break
         }
@@ -369,6 +467,8 @@ final class WebBrowserModel: NSObject, ObservableObject {
         \(bundledScript("browser-page"))
         """
     }()
+
+    private nonisolated static let zoomScript: String = bundledScript("browser-zoom")
 
     private nonisolated static func bundledScript(_ name: String) -> String {
         guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
@@ -694,6 +794,18 @@ struct WebBrowserView: View {
                             Label("Request Desktop Website", systemImage: "desktopcomputer")
                         }
                     }
+                }
+                if let zoom = model.siteZoom {
+                    Divider()
+                    Button { model.zoomOut() } label: {
+                        Label("Zoom Out", systemImage: "minus.magnifyingglass")
+                    }
+                    .disabled(!model.canZoomOut)
+                    Button { model.zoomIn() } label: {
+                        Label("Zoom In", systemImage: "plus.magnifyingglass")
+                    }
+                    .disabled(!model.canZoomIn)
+                    Text("Zoom \(Int((zoom * 100).rounded()))%")
                 }
             } label: {
                 Image(systemName: "house")

@@ -34,6 +34,14 @@ function recordPlay(track) {
     return serially(async () => {
         const history = await readHistory();
         const now = new Date().toISOString();
+        // The same track listed earlier by name alone, before its link was
+        // found: it gives way to the entry with the link.
+        let earlier = null;
+        if (typeof track.replaces === "string" && track.replaces.startsWith("spotify-title:")
+            && track.replaces !== track.key) {
+            const old = history.findIndex((entry) => entry.key === track.replaces);
+            if (old >= 0) earlier = history.splice(old, 1)[0];
+        }
         const index = history.findIndex((entry) => entry.key === track.key);
         let entry;
         if (index >= 0) {
@@ -51,9 +59,9 @@ function recordPlay(track) {
                 url: track.url || null,
                 title: track.title,
                 artist: track.artist || "",
-                firstPlayed: now,
+                firstPlayed: (earlier && earlier.firstPlayed) || now,
                 lastPlayed: now,
-                plays: 1
+                plays: (earlier && earlier.plays) || 1
             };
         }
         history.unshift(entry);

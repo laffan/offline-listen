@@ -1979,6 +1979,47 @@ final class DownloadManager: ObservableObject {
     /// A single track enqueues one ordinary download and shows no popup; an
     /// album, playlist or artist reuses the playlist machinery wholesale —
     /// selection popup, `folder(named:fallback:)`, one child job per pick.
+    /// A single track's title, artists and length, from the first source that
+    /// answers: Spotify's API when credentials are saved, then the track's
+    /// public page (`SpotifyTrackPage`), then the name the web player showed
+    /// when the item was added (`DownloadJob.pageTrack(id:)`).
+    ///
+    /// An API failure falls through to the next source rather than failing
+    /// the download: a track the API says isn't there (404) can still have a
+    /// public page, and a Development Mode app's API access is narrower than
+    /// what the page shows. Only a cancellation stops here. When nothing
+    /// answers, the API's own error is the one reported, since it's the most
+    /// specific.
+    private func spotifyTrack(id: String, client: SpotifyClient?, job: DownloadJob) async throws -> SpotifyTrack {
+        var apiError: Error?
+        if let client {
+            do {
+                return try await client.track(id: id)
+            } catch {
+                if isCancellation(error) { throw error }
+                apiError = error
+                appLog("Spotify's API couldn't read track \(id) (\(error.localizedDescription)) — trying the track's public page instead.",
+                       level: .warning, category: "Queue")
+            }
+        }
+        let why = apiError == nil ? "No Spotify credentials" : "The API didn't answer"
+        if let read = await SpotifyTrackPage.track(id: id) {
+            appLog("\(why) — read \"\(read.displayTitle)\" from the track's page.", category: "Queue")
+            return read
+        }
+        try Task.checkCancellation()
+        if let named = job.pageTrack(id: id) {
+            // The page didn't answer either; the name the web player showed
+            // when the item was added is the next best thing.
+            appLog("\(why) and the track's page didn't say — matching \"\(named.displayTitle)\" by the name the web player showed.",
+                   category: "Queue")
+            return named
+        }
+        appLog("Nothing named Spotify track \(id): \(apiError == nil ? "no credentials, " : "")its page didn't say and it came with no name.",
+               level: .warning, category: "Queue")
+        throw apiError ?? SpotifyError.trackPageUnreadable
+    }
+
     private func runSpotify(_ job: DownloadJob, ref: SpotifyRef) async {
         job.state = .extracting
         defer { job.progressNote = nil }
@@ -1997,22 +2038,7 @@ final class DownloadManager: ObservableObject {
             }
 
             if kind == .track {
-                let track: SpotifyTrack
-                if let client {
-                    track = try await client.track(id: id)
-                } else if let read = await SpotifyTrackPage.track(id: id) {
-                    track = read
-                    appLog("No Spotify credentials — read \"\(read.displayTitle)\" from the track's page.",
-                           category: "Queue")
-                } else if let named = job.pageTrack(id: id) {
-                    // The page didn't answer; the name the web player showed
-                    // when the item was added is the next best thing.
-                    track = named
-                    appLog("No Spotify credentials — matching \"\(named.displayTitle)\" by the name the web player showed.",
-                           category: "Queue")
-                } else {
-                    throw SpotifyError.trackPageUnreadable
-                }
+                let track = try await spotifyTrack(id: id, client: client, job: job)
                 job.title = track.displayTitle
                 job.artist = track.primaryArtist.isEmpty ? nil : track.primaryArtist
                 try Task.checkCancellation()

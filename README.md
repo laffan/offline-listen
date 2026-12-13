@@ -21,7 +21,9 @@ you signed in between launches. Spotify is asked for as a Mac would ask, so it
 serves its full desktop web player rather than the mobile page that sends you
 to the app; the house menu's **Request Mobile Website** / **Request Desktop
 Website** switches the site you're on, and the choice is remembered per site.
-Other sites get what Safari would show on the device.
+Other sites get what Safari would show on the device. On an iPhone a desktop
+site is shown at 50% so more of it fits on screen; the house menu's **Zoom
+Out** / **Zoom In** change that in steps from 50% to 100%, remembered per site.
 The **+** beside the house downloads the page you're on when it's a Spotify
 track or a YouTube video (greyed out on any other page; YouTube asks audio or
 video), and every row of a Spotify tracklist (playlists, albums and the like)
@@ -30,7 +32,11 @@ track has downloaded.
 The sidebar button opens three lists:
 **Listened** — anything played there for more than a few seconds, with a
 **+** beside each track that downloads it straight away (YouTube's **+** asks
-audio or video; videos take the best quality on offer without asking) —
+audio or video; videos take the best quality on offer without asking). Spotify's
+player doesn't show which track is playing, only its album, so the track is
+found in the list on the page you're on or in that album's track list; when
+neither names it the track is listed with its **+** greyed out, and the Log tab
+says what was tried —
 **Added**, with how each of those downloads is going, and the **Shared List**
 the Mac's Safari extension keeps, with its own Download Shared List button. Starting the app's player or
 a preview pauses the page, and the page starting pauses them. Signing in with
@@ -41,8 +47,9 @@ you out of it.
 **Download** — paste a link (YouTube, Vimeo, SoundCloud and anything else
 yt-dlp supports, or a Spotify track/album/playlist/artist) or type a search.
 A single Spotify track downloads without Spotify credentials (its name and
-length are read from the track's public page); albums, playlists and artists
-need them.
+length are read from the track's public page), and the same page is used when
+Spotify's API can't read a track; albums, playlists and artists need
+credentials.
 Choose audio or video. Every video you start asks which resolution — a pasted
 link (several links ask one after another), a search result, Convert to Video,
 Find Alternative, a restart — and only a choice downloads: Cancel or swipe the
